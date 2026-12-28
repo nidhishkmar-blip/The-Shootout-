@@ -1,0 +1,6 @@
+{
+  "name": "The Shootout",
+  "description": "Pick one attacker from 10 strikers and midfielders, face one of 5 goalkeepers, and take 5 penalties to see how many goals you score.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
