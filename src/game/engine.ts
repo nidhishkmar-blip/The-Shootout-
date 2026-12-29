@@ -1,24 +1,40 @@
 import { drawRealisticAttacker, drawRealisticGoalkeeper } from './playerRenderer';
 import { TOTAL_KICKS } from './roster';
 import { sound } from './sound';
+import { buildShootoutOrder, squadPlayerToAttacker } from './teams';
+import {
+  BALL_RADIUS,
+  GOAL_DEPTH,
+  GOAL_H,
+  GOAL_HALF_W,
+  MAX_SHOOTOUT_KICKS,
+  POST_RADIUS,
+  SPOT_Z,
+  clamp,
+  computeShotSpeedKmh,
+  describeShot,
+  evaluateShootoutResult,
+  evaluateShotOutcome,
+  lerp,
+  resolveSwipeShotPlan,
+} from './penaltyMath';
 import {
   Attacker,
+  CelebrationHudInfo,
   Goalkeeper,
+  KeeperChoice,
   KickRecord,
   KickStep,
   LiveHudSnapshot,
+  MatchSummary,
+  MpResolvedShotData,
+  MpSwipePayload,
   ShotOutcomeType,
+  Team,
+  TurnSide,
 } from './types';
 
 const STADIUM_STANDS_SRC = '/src/assets/images/daylight_stadium_stands_1798441444068.jpg';
-
-// Authentic FIFA goal & penalty dimensions (in meters)
-const GOAL_HALF_W = 3.66; // 7.32m wide
-const GOAL_H = 2.44; // 2.44m tall
-const GOAL_DEPTH = 2.05;
-const POST_RADIUS = 0.085;
-const BALL_RADIUS = 0.145;
-const SPOT_Z = 8.4;
 
 // Straight-on telephoto broadcast camera framing matching shootout.jpg
 const CAM_Y = 1.48;
@@ -67,6 +83,66 @@ interface TrailPoint {
   age: number;
 }
 
+interface CelebrationRunner {
+  attacker: Attacker;
+  x: number;
+  y: number;
+  z: number;
+  targetX: number;
+  targetZ: number;
+  speed: number;
+  arrived: boolean;
+  phase: number;
+  hopOffset: number;
+  delay: number;
+}
+
+interface FireworkRocket {
+  sx: number;
+  sy: number;
+  vx: number;
+  vy: number;
+  targetY: number;
+  color: string;
+  secondary: string;
+  trail: { x: number; y: number }[];
+  burstKind: 'starburst' | 'crackerCluster';
+}
+
+interface FireworkSpark {
+  sx: number;
+  sy: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  size: number;
+  color: string;
+  isCrackerFlash: boolean;
+  secondaryPopTime?: number;
+  hasPopped?: boolean;
+}
+
+interface CelebrationState {
+  winningSide: TurnSide;
+  winningTeam: Team;
+  heroRole: 'SCORER' | 'KEEPER';
+  heroName: string;
+  heroX: number;
+  heroZ: number;
+  keeperZ: number;
+  attackerX: number;
+  attackerZ: number;
+  runners: CelebrationRunner[];
+  rockets: FireworkRocket[];
+  sparks: FireworkSpark[];
+  rocketCooldown: number;
+  fountainCooldown: number;
+  flashAlpha: number;
+  pendingSummary: MatchSummary;
+  hudInfo: CelebrationHudInfo;
+}
+
 interface ShotPlan {
   finalX: number;
   finalY: number;
@@ -89,17 +165,16 @@ interface ShotPlan {
   recordedSwipe: Vec2[];
 }
 
+export interface MultiplayerEngineConfig {
+  onSubmitShot: (turnNumber: number, swipe: MpSwipePayload) => void;
+  onKeeperChoice: (turnNumber: number, choice: KeeperChoice, locked: boolean) => void;
+  onReadyNext: (turnNumber: number) => void;
+}
+
 interface EngineCallbacks {
   onHudUpdate: (snapshot: LiveHudSnapshot) => void;
-  onMatchComplete: (kicks: KickRecord[]) => void;
-}
-
-function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
-}
-
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
+  onMatchComplete: (summary: MatchSummary) => void;
+  multiplayer?: MultiplayerEngineConfig;
 }
 
 function easeOutCubic(t: number): number {
@@ -126,6 +201,11 @@ function seeded(n: number): number {
 export class ShootoutEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
+  private userTeam: Team;
+  private oppTeam: Team;
+  private userOrder: Attacker[];
+  private oppOrder: Attacker[];
+  private firstShooter: TurnSide;
   private attacker: Attacker;
   private keeper: Goalkeeper;
   private callbacks: EngineCallbacks;
@@ -144,14 +224,34 @@ export class ShootoutEngine {
   private dpr = 1;
   private focal = 920;
   private horizonY = 305;
+  private camZ = CAM_Z;
+  private camY = CAM_Y;
+  private camPitch = CAM_PITCH;
+  private portraitT = 0;
+  private resizeObserver: ResizeObserver | null = null;
+  private postMountRafId: number | null = null;
 
-  // Match progress
-  private kickNumber = 1;
-  private goals = 0;
-  private kicks: KickRecord[] = [];
+  // Alternating match progress
+  private turnNumber = 1; // 1, 2, 3...
+  private roundNumber = 1; // 1..5 (6+ sudden death)
+  private activeSide: TurnSide = 'USER';
+  private userGoals = 0;
+  private oppGoals = 0;
+  private userSaves = 0;
+  private allKicks: KickRecord[] = [];
+  private userKicks: KickRecord[] = [];
+  private oppKicks: KickRecord[] = [];
   private step: KickStep = 'SWIPE';
   private stepTimer = 0;
   private clock = 0;
+
+  // Defending turn (user plays as goalkeeper: -1 Left, 0 Stay, +1 Right)
+  private defendChoice: KeeperChoice = 0;
+  private userLockedChoice = false;
+  private defendCountdownDur = 3.0;
+  private defendHoverZone: KeeperChoice | null = null;
+  private defendLastX: number | null = null;
+  private defendAccumDx = 0;
 
   // Direct Swipe / Gesture tracking (trackpad, mouse, touch)
   private isSwiping = false;
@@ -190,12 +290,27 @@ export class ShootoutEngine {
   private screenShake = 0;
 
   private particles: Particle[] = [];
+  private celebration: CelebrationState | null = null;
+  private readonly celebrationDuration = 5.2;
   private destroyed = false;
+
+  // Real-time multiplayer sync state
+  private isMultiplayer = false;
+  private mpWaitingLabel: string | null = null;
+  private mpShotSubmitted = false;
+  private mpDefendDeadlineMs: number | null = null;
+  private mpLastSentChoice: KeeperChoice = 0;
+  private mpLastSentLocked = false;
+  private mpPendingSummary: MatchSummary | null = null;
+  private mpPendingKickRecord: KickRecord | null = null;
+  private mpPendingScores: { userGoals: number; oppGoals: number; userSaves: number } | null = null;
+  private mpPendingAllKicks: KickRecord[] | null = null;
+  private mpResultReadySent = false;
 
   constructor(
     canvas: HTMLCanvasElement,
-    attacker: Attacker,
-    keeper: Goalkeeper,
+    userTeam: Team,
+    oppTeam: Team,
     callbacks: EngineCallbacks
   ) {
     this.canvas = canvas;
@@ -204,9 +319,21 @@ export class ShootoutEngine {
       throw new Error('Could not initialize 2D canvas context');
     }
     this.ctx = context;
-    this.attacker = attacker;
-    this.keeper = keeper;
+    this.userTeam = userTeam;
+    this.oppTeam = oppTeam;
     this.callbacks = callbacks;
+    this.isMultiplayer = Boolean(callbacks.multiplayer);
+
+    // Higher OVR team shoots first (ties go to user team)
+    this.firstShooter = oppTeam.ovr > userTeam.ovr ? 'OPP' : 'USER';
+
+    // Build unique up-to-11 shootout order:
+    // 5 chosen takers (shuffled) + next 6 best eligible squad players (shuffled, max 1 GK total)
+    this.userOrder = buildShootoutOrder(userTeam);
+    this.oppOrder = buildShootoutOrder(oppTeam);
+
+    this.attacker = this.userOrder[0];
+    this.keeper = this.oppTeam.goalkeeper;
 
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -217,7 +344,11 @@ export class ShootoutEngine {
     img.src = STADIUM_STANDS_SRC;
 
     this.resize();
-    this.setupKick(1);
+    if (!this.isMultiplayer) {
+      this.setupTurn(1);
+    } else {
+      this.pushHud();
+    }
     this.attachEvents();
     this.lastTime = performance.now();
     this.loop(this.lastTime);
@@ -225,26 +356,108 @@ export class ShootoutEngine {
 
   public destroy(): void {
     this.destroyed = true;
+    sound.stopCelebration();
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.postMountRafId !== null) {
+      cancelAnimationFrame(this.postMountRafId);
+      this.postMountRafId = null;
+    }
     this.detachEvents();
   }
 
-  public advanceFromResult(): void {
-    if (this.step !== 'RESULT') return;
-    if (this.kickNumber >= TOTAL_KICKS) {
-      this.callbacks.onMatchComplete([...this.kicks]);
-    } else {
-      this.setupKick(this.kickNumber + 1);
+  // Public user goalkeeper action: Left (-1), Stay (0), or Right (+1)
+  public setDefendChoice(choice: KeeperChoice, lockAndStartRunup = true): void {
+    if (this.activeSide !== 'OPP') return;
+    if (this.step !== 'DEFEND_CHOICE' && this.step !== 'RUNUP') return;
+
+    this.defendChoice = choice;
+    this.defendHoverZone = choice;
+    this.defendAccumDx = choice * 55;
+    this.defendLastX = null;
+    this.userLockedChoice = true;
+    sound.playAimLock();
+
+    if (this.isMultiplayer && this.callbacks.multiplayer) {
+      const shouldLock = this.step === 'DEFEND_CHOICE' ? lockAndStartRunup : this.mpLastSentLocked;
+      if (choice !== this.mpLastSentChoice || shouldLock !== this.mpLastSentLocked) {
+        this.mpLastSentChoice = choice;
+        this.mpLastSentLocked = shouldLock;
+        this.callbacks.multiplayer.onKeeperChoice(this.turnNumber, choice, shouldLock);
+      }
+      if (shouldLock && !this.mpShotSubmitted) {
+        this.mpWaitingLabel = 'Position locked · waiting for opponent shot...';
+      }
+      this.pushHud();
+      return;
     }
+
+    if (this.step === 'DEFEND_CHOICE' && lockAndStartRunup) {
+      this.startAiOpponentRunup();
+      return;
+    }
+    this.pushHud();
   }
 
-  private setupKick(kickNum: number): void {
-    this.kickNumber = kickNum;
-    this.step = 'SWIPE';
+  public startRemoteTurn(params: {
+    turnNumber: number;
+    roundNumber: number;
+    activeSide: TurnSide;
+    firstShooter: TurnSide;
+    attacker: Attacker;
+    keeper: Goalkeeper;
+    userGoals: number;
+    oppGoals: number;
+    userSaves: number;
+    userKicks: KickRecord[];
+    oppKicks: KickRecord[];
+    allKicks: KickRecord[];
+    shotSubmitted: boolean;
+    defenderLocked: boolean;
+    defendDeadlineMs: number | null;
+  }): void {
+    this.turnNumber = params.turnNumber;
+    this.roundNumber = params.roundNumber;
+    this.activeSide = params.activeSide;
+    this.firstShooter = params.firstShooter;
+    this.attacker = params.attacker;
+    this.keeper = params.keeper;
+    this.userGoals = params.userGoals;
+    this.oppGoals = params.oppGoals;
+    this.userSaves = params.userSaves;
+    this.userKicks = [...params.userKicks];
+    this.oppKicks = [...params.oppKicks];
+    this.allKicks = [...params.allKicks];
+
+    this.step = params.activeSide === 'USER' ? 'SWIPE' : 'DEFEND_CHOICE';
     this.stepTimer = 0;
+    this.defendChoice = 0;
+    this.userLockedChoice = params.activeSide === 'OPP' && params.defenderLocked;
+    this.defendHoverZone = null;
+    this.defendLastX = null;
+    this.defendAccumDx = 0;
+
+    this.mpShotSubmitted = params.shotSubmitted;
+    this.mpDefendDeadlineMs = params.defendDeadlineMs;
+    this.mpLastSentChoice = 0;
+    this.mpLastSentLocked = params.defenderLocked;
+    this.mpPendingSummary = null;
+    this.mpPendingKickRecord = null;
+    this.mpPendingScores = null;
+    this.mpPendingAllKicks = null;
+    this.mpResultReadySent = false;
+
+    if (params.activeSide === 'USER' && params.shotSubmitted) {
+      this.mpWaitingLabel = 'Shot sent · waiting for opponent keeper...';
+    } else if (params.activeSide === 'OPP' && params.defenderLocked && !params.shotSubmitted) {
+      this.mpWaitingLabel = 'Position locked · waiting for opponent shot...';
+    } else if (params.activeSide === 'OPP' && params.shotSubmitted && !params.defenderLocked) {
+      this.mpWaitingLabel = 'Opponent struck · lock your dive!';
+    } else {
+      this.mpWaitingLabel = null;
+    }
 
     this.isSwiping = false;
     this.activePointerId = null;
@@ -270,6 +483,213 @@ export class ShootoutEngine {
     this.postShake = 0;
 
     sound.playWhistle();
+    this.pushHud();
+  }
+
+  public updateRemoteWaiting(params: {
+    turnNumber: number;
+    shotSubmitted: boolean;
+    defenderLocked: boolean;
+    defendDeadlineMs: number | null;
+  }): void {
+    if (params.turnNumber !== this.turnNumber) return;
+    if (this.step !== 'SWIPE' && this.step !== 'DEFEND_CHOICE') return;
+    this.mpShotSubmitted = params.shotSubmitted;
+    this.mpDefendDeadlineMs = params.defendDeadlineMs;
+
+    if (this.activeSide === 'USER') {
+      if (params.shotSubmitted && !params.defenderLocked) {
+        this.mpWaitingLabel = 'Shot sent · waiting for opponent keeper...';
+      } else if (!params.shotSubmitted && params.defenderLocked) {
+        this.mpWaitingLabel = 'Keeper is set · take your penalty!';
+      }
+    } else {
+      if (params.shotSubmitted && !params.defenderLocked) {
+        this.mpWaitingLabel = 'Opponent struck · lock your dive!';
+      } else if (params.defenderLocked && !params.shotSubmitted) {
+        this.mpWaitingLabel = 'Position locked · waiting for opponent shot...';
+      }
+    }
+    this.pushHud();
+  }
+
+  public applyRemoteShotResult(params: {
+    turnNumber: number;
+    shotPlan: MpResolvedShotData;
+    kickRecord: KickRecord;
+    userGoals: number;
+    oppGoals: number;
+    userSaves: number;
+    allKicks: KickRecord[];
+    summaryIfComplete: MatchSummary | null;
+  }): void {
+    if (params.turnNumber !== this.turnNumber) return;
+    this.mpWaitingLabel = null;
+    this.mpDefendDeadlineMs = null;
+    this.mpPendingKickRecord = params.kickRecord;
+    this.mpPendingScores = {
+      userGoals: params.userGoals,
+      oppGoals: params.oppGoals,
+      userSaves: params.userSaves,
+    };
+    this.mpPendingAllKicks = params.allKicks;
+    this.mpPendingSummary = params.summaryIfComplete;
+    this.mpResultReadySent = false;
+
+    this.shot = {
+      ...params.shotPlan,
+      recordedSwipe: [],
+    };
+    this.ballSpin = params.shotPlan.curveNormalized;
+    this.step = 'RUNUP';
+    this.stepTimer = 0;
+    this.attackerProgress = 0;
+    this.hasPassedGoalLine = false;
+    this.impactTriggered = false;
+    this.pushHud();
+  }
+
+  private computeCompletedSummary(): MatchSummary | null {
+    if (this.isMultiplayer && this.callbacks.multiplayer) {
+      return this.mpPendingSummary;
+    }
+
+    const userTaken = this.userKicks.length;
+    const oppTaken = this.oppKicks.length;
+    const status = evaluateShootoutResult({
+      aGoals: this.userGoals,
+      bGoals: this.oppGoals,
+      aTaken: userTaken,
+      bTaken: oppTaken,
+      regRounds: TOTAL_KICKS,
+      maxRounds: MAX_SHOOTOUT_KICKS,
+    });
+
+    if (!status.isComplete || !status.winner) {
+      return null;
+    }
+
+    const winner: 'USER' | 'OPP' | 'DRAW' =
+      status.winner === 'A' ? 'USER' : status.winner === 'B' ? 'OPP' : 'DRAW';
+    return {
+      id: `${Date.now()}`,
+      playedAt: Date.now(),
+      userTeamId: this.userTeam.id,
+      userTeamName: this.userTeam.name,
+      userTeamCode: this.userTeam.code,
+      oppTeamId: this.oppTeam.id,
+      oppTeamName: this.oppTeam.name,
+      oppTeamCode: this.oppTeam.code,
+      firstShooter: this.firstShooter,
+      userGoals: this.userGoals,
+      oppGoals: this.oppGoals,
+      userSaves: this.userSaves,
+      roundsPlayed: Math.max(userTaken, oppTaken),
+      winner,
+      kicks: [...this.allKicks],
+    };
+  }
+
+  public advanceFromCelebration(): void {
+    if (this.step !== 'CELEBRATION' || !this.celebration) return;
+    const summary = this.celebration.pendingSummary;
+    this.celebration = null;
+    this.mpPendingSummary = null;
+    sound.stopCelebration();
+    this.callbacks.onMatchComplete(summary);
+  }
+
+  public advanceFromResult(): void {
+    if (this.step === 'CELEBRATION') {
+      this.advanceFromCelebration();
+      return;
+    }
+    if (this.step !== 'RESULT') return;
+
+    if (this.isMultiplayer && this.callbacks.multiplayer) {
+      if (this.mpPendingSummary) {
+        const done = this.mpPendingSummary;
+        this.mpPendingSummary = null;
+        this.callbacks.onMatchComplete(done);
+        return;
+      }
+      if (!this.mpResultReadySent) {
+        this.mpResultReadySent = true;
+        this.mpWaitingLabel = 'Waiting for next turn...';
+        this.callbacks.multiplayer.onReadyNext(this.turnNumber);
+        this.pushHud();
+      }
+      return;
+    }
+
+    const summary = this.computeCompletedSummary();
+    if (summary) {
+      this.callbacks.onMatchComplete(summary);
+      return;
+    }
+
+    this.setupTurn(this.turnNumber + 1);
+  }
+
+  private setupTurn(turnNum: number): void {
+    this.turnNumber = turnNum;
+    this.roundNumber = Math.ceil(turnNum / 2);
+    const secondShooter: TurnSide = this.firstShooter === 'USER' ? 'OPP' : 'USER';
+    this.activeSide = turnNum % 2 === 1 ? this.firstShooter : secondShooter;
+
+    // Select the next unique player in the 11-player shootout order (never repeating the chosen 5)
+    const idx = this.roundNumber - 1;
+    if (this.activeSide === 'USER') {
+      this.attacker = this.userOrder[Math.min(idx, this.userOrder.length - 1)];
+      this.keeper = this.oppTeam.goalkeeper;
+      this.step = 'SWIPE';
+    } else {
+      this.attacker = this.oppOrder[Math.min(idx, this.oppOrder.length - 1)];
+      this.keeper = this.userTeam.goalkeeper;
+      this.step = 'DEFEND_CHOICE';
+    }
+
+    this.stepTimer = 0;
+    this.defendChoice = 0;
+    this.userLockedChoice = false;
+    this.defendHoverZone = null;
+    this.defendLastX = null;
+    this.defendAccumDx = 0;
+
+    this.isSwiping = false;
+    this.activePointerId = null;
+    this.swipePoints = [];
+    this.fadeRibbonAlpha = 0;
+    this.fadeRibbonPoints = [];
+    this.lastSwipeHint = null;
+
+    this.ballPos = { x: 0, y: BALL_RADIUS, z: SPOT_Z };
+    this.ballVel = { x: 0, y: 0, z: 0 };
+    this.ballSpin = 0;
+    this.hasPassedGoalLine = false;
+    this.impactTriggered = false;
+    this.trail = [];
+    this.shot = null;
+
+    this.attackerProgress = 0;
+    this.keeperX = 0;
+    this.keeperY = 0;
+    this.keeperDiveAmount = 0;
+    this.keeperDiveAngle = 0;
+    this.netRippleStrength = 0;
+    this.postShake = 0;
+
+    sound.playWhistle();
+    this.pushHud();
+  }
+
+  private startAiOpponentRunup(): void {
+    const plan = this.buildAiOpponentShotPlan(this.defendChoice);
+    this.shot = plan;
+    this.ballSpin = plan.curveNormalized;
+    this.step = 'RUNUP';
+    this.stepTimer = 0;
+    this.attackerProgress = 0;
     this.pushHud();
   }
 
@@ -416,10 +836,8 @@ export class ShootoutEngine {
 
     targetY = clamp(targetY, BALL_RADIUS, GOAL_H + 1.15);
 
-    // Shot speed (km/h) strictly driven by attacker's SHO (65%) and PHY (35%) ratings
-    const powerRating = this.attacker.stats.sho * 0.65 + this.attacker.stats.phy * 0.35;
-    const maxSpeed = 96 + (powerRating - 70) * 1.45; // Bruno (~74.8) ~103 km/h vs Haaland (~91.0) ~126 km/h vs Kane (~90.2) ~125 km/h
-    const speedKmh = Math.round(lerp(62, clamp(maxSpeed, 94, 134), clamp(power * 1.05, 0, 1)));
+    // Shot speed (km/h) strictly driven by attacker's SHO (65%) and PHY (35%) ratings across the full player range (GK/DF -> ST)
+    const speedKmh = computeShotSpeedKmh(this.attacker.stats, power);
 
     return {
       valid: true,
@@ -436,164 +854,92 @@ export class ShootoutEngine {
     const res = this.analyzeSwipe(points);
     if (!res.valid) return null;
 
-    // Attacker derived ratings strictly from PDF table attributes
+    const core = resolveSwipeShotPlan({
+      attacker: this.attacker,
+      keeper: this.keeper,
+      roundNumber: this.roundNumber,
+      swipe: {
+        targetX: res.targetX,
+        targetY: res.targetY,
+        curveNormalized: res.curveNormalized,
+        power: res.power,
+      },
+    });
+
+    return {
+      ...core,
+      recordedSwipe: [...points],
+    };
+  }
+
+  // (Offline shot plan logic delegates to shared penaltyMath.ts above)
+
+  // AI Opponent penalty kick strictly driven by attacker's stats vs user's manual Left / Stay / Right dive
+  private buildAiOpponentShotPlan(userDiveDir: KeeperChoice): ShotPlan {
     const atkStats = this.attacker.stats;
-    const precRating = atkStats.sho * 0.6 + atkStats.pas * 0.4; // accuracy to drawn swipe
-    const curveRating = atkStats.pas * 0.55 + atkStats.dri * 0.45; // curl bend capability
-    const compRating = this.attacker.ovr * 0.5 + atkStats.dri * 0.25 + atkStats.sho * 0.25;
+    const powerRating = atkStats.sho * 0.65 + atkStats.phy * 0.35;
+    const precRating = atkStats.sho * 0.6 + atkStats.pas * 0.4;
+    const curveRating = atkStats.pas * 0.55 + atkStats.dri * 0.45;
+    const compRating = atkStats.sho * 0.45 + atkStats.dri * 0.3 + atkStats.pas * 0.25;
 
-    // Goalkeeper derived ratings strictly from PDF table attributes
-    const gkStats = this.keeper.stats;
-    const gkRead = gkStats.positioning * 0.7 + this.keeper.ovr * 0.3;
-    const gkReachX = gkStats.diving * 0.65 + gkStats.positioning * 0.35;
-    const gkReachY = gkStats.diving * 0.5 + gkStats.handling * 0.5;
-    const gkReact = gkStats.reflexes * 0.75 + gkStats.speed * 0.25;
-    const gkHandle = gkStats.handling;
+    // Pick intended corner/zone (realistic spread across Left, Center, Right)
+    const r = Math.random();
+    const aimedZone: KeeperChoice = r < 0.42 ? -1 : r < 0.84 ? 1 : 0;
 
-    // Shot scatter around the drawn swipe line scales strictly with SHO + PAS & composure on late kicks
-    const pressure = this.kickNumber >= 4 ? (this.kickNumber === 5 ? 1.32 : 1.15) : 1.0;
-    const compShield = clamp(1 - (compRating - 72) / 36, 0.45, 1.15);
-    const precJitter = clamp((96 - precRating) / 28, 0.08, 1.0) * 0.42 * pressure * compShield;
-    const finalX = res.targetX + (Math.random() - 0.5) * precJitter;
-    const finalY = Math.max(
-      BALL_RADIUS,
-      res.targetY + (Math.random() - 0.5) * precJitter * 0.68
-    );
+    // Higher shooting/composure players tuck penalties tighter into corners
+    const cornerQuality = clamp((precRating - 70) / 24, 0.25, 1.0);
+    let finalX: number;
+    let finalY: number;
 
-    // True lateral Bezier control point matching the user's finger bow, scaled strictly by PAS + DRI
-    const curveSkill = clamp((curveRating - 68) / 24, 0.35, 1.18);
-    const curveMaxMeters = 2.0 + curveSkill * 1.45;
-    const controlX = lerp(0, finalX, 0.5) + res.curveNormalized * curveMaxMeters;
+    if (aimedZone === 0) {
+      finalX = (Math.random() - 0.5) * 1.1;
+      finalY = lerp(0.65, 1.75, Math.random());
+    } else {
+      const edgeOffset = lerp(1.6, 3.22, 0.35 + Math.random() * 0.65 * cornerQuality);
+      finalX = aimedZone * edgeOffset;
+      // Top corner vs low driven
+      finalY =
+        Math.random() < 0.48
+          ? lerp(0.28, 0.92, Math.random())
+          : lerp(1.38, 2.15, Math.random() * cornerQuality + 0.15);
+    }
 
-    // Slight natural loft along the parabolic arc (straight rockets stay flatter)
-    const arcLift = 0.22 + (1 - res.power) * 0.45 + Math.abs(res.curveNormalized) * 0.12;
-    const controlY = lerp(BALL_RADIUS, finalY, 0.56) + arcLift;
+    // Small realistic miss/post probability inversely proportional to attacker rating
+    const pressure = this.roundNumber >= 4 ? (this.roundNumber >= 5 ? 1.25 : 1.1) : 1.0;
+    const missRisk = clamp((92 - compRating) / 140, 0.03, 0.14) * pressure;
+    if (Math.random() < missRisk) {
+      if (Math.random() < 0.55 && aimedZone !== 0) {
+        finalX = aimedZone * (GOAL_HALF_W + 0.22 + Math.random() * 0.55);
+      } else {
+        finalY = GOAL_H + 0.2 + Math.random() * 0.55;
+      }
+    }
+
+    // Realistic curve & speed driven by attacker attributes across full player range
+    const curveMax = clamp((curveRating - 46) / 48, 0.12, 1.0);
+    const curveNormalized =
+      aimedZone === 0
+        ? (Math.random() - 0.5) * 0.25
+        : Number((aimedZone * (0.2 + Math.random() * 0.55) * curveMax).toFixed(2));
+    const power = clamp(0.55 + Math.random() * 0.42, 0.45, 0.98);
+    const maxSpeed = 96 + (powerRating - 70) * 1.45;
+    const speedKmh = Math.round(lerp(66, clamp(maxSpeed, 72, 132), power));
+    const flightDuration = clamp(12.2 / (speedKmh / 3.6) + 0.12, 0.4, 0.92);
+
+    const curveMaxMeters = 1.2 + curveMax * 1.9;
+    const controlX = lerp(0, finalX, 0.5) + curveNormalized * curveMaxMeters;
+    const controlY = lerp(BALL_RADIUS, finalY, 0.56) + 0.24 + (1 - power) * 0.35;
     const controlZ = SPOT_Z * 0.52;
 
-    const flightDuration = clamp(12.2 / (res.speedKmh / 3.6) + 0.08, 0.36, 0.74);
-
-    // Goalkeeper reading / guessing side strictly from Positioning + OVR vs attacker's curve deception & DRI
-    const curveDeception = Math.abs(res.curveNormalized) * (0.16 + (atkStats.dri - 72) * 0.004);
-    const readProb = clamp(
-      0.22 + ((gkRead - 78) / 14) * 0.36 - curveDeception - ((compRating - 78) / 20) * 0.08,
-      0.14,
-      0.66
+    const base = this.evaluateOutcome(
+      finalX,
+      finalY,
+      curveNormalized,
+      speedKmh,
+      flightDuration,
+      userDiveDir,
+      true
     );
-    const shotZoneDir: -1 | 0 | 1 = finalX < -0.95 ? -1 : finalX > 0.95 ? 1 : 0;
-
-    let keeperDiveDir: -1 | 0 | 1;
-    if (Math.random() < readProb) {
-      keeperDiveDir = shotZoneDir;
-    } else if (Math.abs(res.curveNormalized) > 0.35 && Math.random() < 0.72) {
-      keeperDiveDir = res.curveNormalized > 0 ? 1 : -1;
-    } else {
-      const allZones: Array<-1 | 0 | 1> = [-1, 0, 1];
-      const options = allZones.filter((d) => d !== shotZoneDir);
-      keeperDiveDir = options[Math.random() < 0.7 ? 0 : 1] ?? 1;
-      if (shotZoneDir === 0 && Math.random() < 0.8) {
-        keeperDiveDir = Math.random() < 0.5 ? -1 : 1;
-      }
-    }
-
-    // Keeper dive distance strictly from Diving + Positioning
-    const reachFactor = 0.78 + clamp((gkReachX - 78) / 14, 0, 1) * 0.34;
-    const maxDiveX = 2.62 * reachFactor;
-    const keeperTargetX =
-      keeperDiveDir === 0 ? clamp(finalX * 0.28, -0.52, 0.52) : keeperDiveDir * maxDiveX;
-    const keeperTargetY =
-      keeperDiveDir === 0
-        ? clamp(finalY * 0.65, 0.7, 1.55)
-        : clamp(finalY * 0.78 + (Math.random() - 0.5) * 0.32, 0.45, 2.04);
-
-    // Reaction delay strictly from Reflexes (75%) + Speed (25%) vs shot velocity
-    const speedStrain = (res.speedKmh - 75) / 140;
-    const keeperDelay = clamp(
-      0.21 - ((gkReact - 64) / 22) * 0.115 + speedStrain * 0.085,
-      0.04,
-      0.26
-    );
-
-    // Goalpost / crossbar / inside / wide geometry check at goal line z = 0
-    const absX = Math.abs(finalX);
-    const inWidth = absX <= GOAL_HALF_W - BALL_RADIUS * 0.55;
-    const inHeight = finalY <= GOAL_H - BALL_RADIUS * 0.55;
-
-    const hitLeftPost =
-      Math.abs(finalX + GOAL_HALF_W) <= POST_RADIUS + BALL_RADIUS * 0.8 &&
-      finalY <= GOAL_H + POST_RADIUS + BALL_RADIUS * 0.5;
-    const hitRightPost =
-      Math.abs(finalX - GOAL_HALF_W) <= POST_RADIUS + BALL_RADIUS * 0.8 &&
-      finalY <= GOAL_H + POST_RADIUS + BALL_RADIUS * 0.5;
-    const hitCrossbar =
-      Math.abs(finalY - GOAL_H) <= POST_RADIUS + BALL_RADIUS * 0.8 &&
-      absX <= GOAL_HALF_W + POST_RADIUS + BALL_RADIUS * 0.4;
-
-    let outcome: ShotOutcomeType = 'GOAL';
-    let label = this.describeShot(finalX, finalY, res.curveNormalized);
-    let postImpactType: ShotPlan['postImpactType'] = 'none';
-    let postImpactX = finalX;
-    let postImpactY = finalY;
-
-    if (!inWidth || !inHeight) {
-      if (hitLeftPost || hitRightPost || hitCrossbar) {
-        const luckyIn = inWidth && finalY < GOAL_H + 0.06 && Math.random() < 0.36;
-        postImpactType = hitCrossbar ? 'crossbar' : hitLeftPost ? 'left' : 'right';
-        postImpactX = hitLeftPost ? -GOAL_HALF_W : hitRightPost ? GOAL_HALF_W : finalX;
-        postImpactY = hitCrossbar ? GOAL_H : finalY;
-        if (luckyIn) {
-          outcome = 'GOAL';
-          label = hitCrossbar ? 'In off the Bar!' : 'In off the Post!';
-        } else {
-          outcome = 'POST';
-          label = hitCrossbar ? 'Off the Crossbar' : 'Off the Post';
-        }
-      } else {
-        outcome = 'MISSED';
-        label =
-          finalY > GOAL_H && absX <= GOAL_HALF_W + 0.45
-            ? 'Over the Bar'
-            : finalX < -GOAL_HALF_W
-            ? 'Wide Left'
-            : 'Wide Right';
-      }
-    } else if (hitLeftPost || hitRightPost || hitCrossbar) {
-      outcome = 'GOAL';
-      postImpactType = hitCrossbar ? 'crossbar' : hitLeftPost ? 'left' : 'right';
-      postImpactX = hitLeftPost ? -GOAL_HALF_W : hitRightPost ? GOAL_HALF_W : finalX;
-      postImpactY = hitCrossbar ? GOAL_H : finalY;
-      label = hitCrossbar ? 'In off the Bar!' : 'In off the Post!';
-    }
-
-    // Keeper save check strictly driven by Diving, Handling, Positioning, Reflexes vs shot speed/placement
-    if (outcome === 'GOAL') {
-      const saveWindowX =
-        (0.62 + clamp((gkReachX - 78) / 14, 0, 1) * 0.56) * (flightDuration / 0.48);
-      const saveWindowY = 0.62 + clamp((gkReachY - 78) / 14, 0, 1) * 0.38;
-      const distNormX = Math.abs(finalX - keeperTargetX) / clamp(saveWindowX, 0.62, 1.32);
-      const distNormY = Math.abs(finalY - keeperTargetY) / saveWindowY;
-      const isTopCorner =
-        Math.abs(finalX) > 2.55 && finalY > 1.75 && res.speedKmh >= 92;
-      const saveDistance = Math.hypot(distNormX, distNormY * 0.92);
-      const sameZone =
-        (keeperDiveDir === 0 && Math.abs(finalX) < 1.1) ||
-        (keeperDiveDir !== 0 && Math.sign(finalX) === keeperDiveDir);
-
-      // Handling protects against scorching shots bursting past the keeper's gloves!
-      const shotPowerOverload = Math.max(0, (res.speedKmh - 102) / 36);
-      const handlingHold = clamp((gkHandle - 76) / 18, 0, 1);
-      const slipThroughChance = shotPowerOverload * (1 - handlingHold * 0.65) * 0.45;
-      const softBonus = res.speedKmh < 80 ? 0.25 : 0;
-
-      if (sameZone && !isTopCorner && saveDistance <= 1.02 + softBonus) {
-        if (Math.random() < slipThroughChance) {
-          outcome = 'GOAL';
-          label = `Power Through Gloves · ${res.speedKmh} km/h`;
-        } else {
-          outcome = 'SAVED';
-          label = `Saved · ${this.keeper.shortName}`;
-        }
-      }
-    }
 
     return {
       finalX,
@@ -601,40 +947,57 @@ export class ShootoutEngine {
       controlX,
       controlY,
       controlZ,
-      curveNormalized: res.curveNormalized,
-      power: res.power,
-      speedKmh: res.speedKmh,
+      curveNormalized,
+      power,
+      speedKmh,
       flightDuration,
-      outcome,
-      label,
-      keeperDiveDir,
-      keeperTargetX,
-      keeperTargetY,
-      keeperDelay,
-      postImpactType,
-      postImpactX,
-      postImpactY,
-      recordedSwipe: [...points],
+      outcome: base.outcome,
+      label: base.label,
+      keeperDiveDir: userDiveDir,
+      keeperTargetX: base.keeperTargetX,
+      keeperTargetY: base.keeperTargetY,
+      keeperDelay: base.keeperDelay,
+      postImpactType: base.postImpactType,
+      postImpactX: base.postImpactX,
+      postImpactY: base.postImpactY,
+      recordedSwipe: [],
     };
   }
 
+  private evaluateOutcome(
+    finalX: number,
+    finalY: number,
+    curveNormalized: number,
+    speedKmh: number,
+    flightDuration: number,
+    keeperDiveDir: KeeperChoice,
+    isUserKeeper: boolean
+  ) {
+    return evaluateShotOutcome({
+      keeperStats: this.keeper.stats,
+      keeperShortName: this.keeper.shortName,
+      finalX,
+      finalY,
+      curveNormalized,
+      speedKmh,
+      flightDuration,
+      keeperDiveDir,
+      isUserKeeper,
+    });
+  }
+
   private describeShot(x: number, y: number, curve: number): string {
-    const curveTag =
-      Math.abs(curve) > 0.28 ? (curve > 0 ? ' · Whipped Curl' : ' · Curled In') : '';
-    const heightLabel = y > 1.68 ? 'Top' : y < 0.72 ? 'Bottom' : 'Mid';
-    if (x < -1.15) return `${heightLabel} Left${curveTag}`;
-    if (x > 1.15) return `${heightLabel} Right${curveTag}`;
-    return `${y > 1.65 ? 'High Center' : 'Down the Middle'}${curveTag}`;
+    return describeShot(x, y, curve);
   }
 
   // ===================== PROJECTION & RESIZE =====================
 
   private project(x: number, y: number, z: number): Projected {
     const dx = x;
-    const dy = y - CAM_Y;
-    const fwd = CAM_Z - z; // positive distance in front of camera
-    const cosP = Math.cos(CAM_PITCH);
-    const sinP = Math.sin(CAM_PITCH);
+    const dy = y - this.camY;
+    const fwd = this.camZ - z; // positive distance in front of camera
+    const cosP = Math.cos(this.camPitch);
+    const sinP = Math.sin(this.camPitch);
     // Rotate slightly downward: pitch > 0 tilts forward vector down so targetY projects to horizonY
     const ry = dy * cosP + fwd * sinP;
     const rz = fwd * cosP - dy * sinP;
@@ -652,8 +1015,8 @@ export class ShootoutEngine {
     const parent = this.canvas.parentElement;
     if (!parent) return;
     const rect = parent.getBoundingClientRect();
-    const w = Math.max(320, Math.floor(rect.width));
-    const h = Math.max(240, Math.floor(rect.height));
+    const w = Math.max(320, Math.round(rect.width));
+    const h = Math.max(240, Math.round(rect.height));
 
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.width = w;
@@ -662,9 +1025,37 @@ export class ShootoutEngine {
     this.canvas.height = Math.floor(h * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    // Frame the goal (~54% width, ~32% height), crowd top ~42%, pitch bottom ~44%, matching shootout.jpg
-    this.focal = Math.min(w * 1.62, h * 2.88);
-    this.horizonY = h * 0.425;
+    // Smoothly zoom and frame portrait/mobile viewports while keeping desktop (aspect >= 1.05) unchanged
+    const aspect = w / h;
+    const portraitT = clamp((1.05 - aspect) / 0.35, 0, 1);
+    this.portraitT = portraitT;
+
+    const desktopFocal = Math.min(w * 1.62, h * 2.88);
+    const desktopHorizonY = h * 0.425;
+    const desktopCamZ = CAM_Z;
+    const desktopCamY = CAM_Y;
+    const desktopTargetY = CAM_TARGET_Y;
+
+    const portraitFocal = w * 1.66;
+    const portraitCamZ = 16.0;
+    const portraitCamY = 1.56;
+    const portraitTargetY = 0.92;
+    const portraitPitch = Math.atan2(portraitCamY - portraitTargetY, portraitCamZ);
+
+    // Anchor crossbar below the mobile scorecard on every phone height
+    const dyBar = GOAL_H - portraitCamY;
+    const ryBar = dyBar * Math.cos(portraitPitch) + portraitCamZ * Math.sin(portraitPitch);
+    const rzBar = portraitCamZ * Math.cos(portraitPitch) - dyBar * Math.sin(portraitPitch);
+    const barScale = portraitFocal / Math.max(0.5, rzBar);
+    const targetBarY = clamp(h * 0.255, 130, h * 0.305);
+    const portraitHorizonY = targetBarY + ryBar * barScale;
+
+    this.focal = lerp(desktopFocal, portraitFocal, portraitT);
+    this.horizonY = lerp(desktopHorizonY, portraitHorizonY, portraitT);
+    this.camZ = lerp(desktopCamZ, portraitCamZ, portraitT);
+    this.camY = lerp(desktopCamY, portraitCamY, portraitT);
+    const targetY = lerp(desktopTargetY, portraitTargetY, portraitT);
+    this.camPitch = Math.atan2(this.camY - targetY, this.camZ);
 
     this.buildCrowdCache();
   }
@@ -806,21 +1197,50 @@ export class ShootoutEngine {
     this.crowdCacheH = h;
   }
 
-  // ===================== POINTER & TRACKPAD EVENTS =====================
+  // ===================== POINTER, KEYBOARD & TRACKPAD EVENTS =====================
+
+  private zoneFromScreenX(screenX: number): KeeperChoice {
+    const leftEdge = this.width * 0.38;
+    const rightEdge = this.width * 0.62;
+    if (screenX < leftEdge) return -1;
+    if (screenX > rightEdge) return 1;
+    return 0;
+  }
 
   private handlePointerDown = (e: PointerEvent): void => {
     sound.unlock();
+    if (this.step === 'CELEBRATION' && this.stepTimer > 1.1) {
+      this.advanceFromCelebration();
+      return;
+    }
     if (this.step === 'RESULT' && this.stepTimer > 0.4) {
       this.advanceFromResult();
       return;
     }
+
+    const rect = this.canvas.getBoundingClientRect();
+    const lx = e.clientX - rect.left;
+    const ly = e.clientY - rect.top;
+
+    // Defending turn: tap/click left, center, or right side of the goal to dive/stay!
+    if (this.step === 'DEFEND_CHOICE') {
+      const zone = this.zoneFromScreenX(lx);
+      this.setDefendChoice(zone, true);
+      return;
+    }
+    if (this.step === 'RUNUP' && this.activeSide === 'OPP') {
+      const zone = this.zoneFromScreenX(lx);
+      this.setDefendChoice(zone, false);
+      return;
+    }
+
     if (this.step !== 'SWIPE') return;
+    if (this.isMultiplayer && this.mpShotSubmitted) return;
 
     this.canvas.setPointerCapture?.(e.pointerId);
-    const rect = this.canvas.getBoundingClientRect();
     const pt: Vec2 = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
+      x: lx,
+      y: ly,
       t: performance.now(),
     };
     this.isSwiping = true;
@@ -830,12 +1250,56 @@ export class ShootoutEngine {
     this.pushHud();
   };
 
+  private applyDefendMotionDelta(dx: number): void {
+    const threshold = 22;
+    this.defendAccumDx = clamp(this.defendAccumDx + dx, -95, 95);
+    const nextChoice: KeeperChoice =
+      this.defendAccumDx <= -threshold
+        ? -1
+        : this.defendAccumDx >= threshold
+        ? 1
+        : 0;
+
+    if (nextChoice !== this.defendChoice) {
+      this.defendChoice = nextChoice;
+      this.defendHoverZone = nextChoice;
+      this.userLockedChoice = true;
+      if (this.isMultiplayer && this.callbacks.multiplayer && nextChoice !== this.mpLastSentChoice) {
+        this.mpLastSentChoice = nextChoice;
+        this.callbacks.multiplayer.onKeeperChoice(this.turnNumber, nextChoice, this.mpLastSentLocked);
+      }
+      this.pushHud();
+    }
+  }
+
+  private handleDefendTrackpadMove = (e: PointerEvent): void => {
+    if (this.activeSide !== 'OPP') return;
+    if (this.step !== 'DEFEND_CHOICE' && this.step !== 'RUNUP') return;
+
+    if (this.defendLastX === null) {
+      this.defendLastX = e.clientX;
+      return;
+    }
+    const dx = e.clientX - this.defendLastX;
+    this.defendLastX = e.clientX;
+    if (Math.abs(dx) < 0.5) return;
+
+    this.applyDefendMotionDelta(dx);
+  };
+
   private handlePointerMove = (e: PointerEvent): void => {
-    if (!this.isSwiping || e.pointerId !== this.activePointerId) return;
+    if (this.activeSide === 'OPP' && (this.step === 'DEFEND_CHOICE' || this.step === 'RUNUP')) {
+      return;
+    }
+
     const rect = this.canvas.getBoundingClientRect();
+    const lx = e.clientX - rect.left;
+    const ly = e.clientY - rect.top;
+
+    if (!this.isSwiping || e.pointerId !== this.activePointerId) return;
     const pt: Vec2 = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
+      x: lx,
+      y: ly,
       t: performance.now(),
     };
     const prev = this.swipePoints[this.swipePoints.length - 1];
@@ -856,6 +1320,30 @@ export class ShootoutEngine {
     this.canvas.releasePointerCapture?.(e.pointerId);
     this.isSwiping = false;
     this.activePointerId = null;
+
+    if (this.isMultiplayer && this.callbacks.multiplayer) {
+      const analyzed = this.analyzeSwipe(this.swipePoints);
+      if (!analyzed.valid) {
+        this.swipePoints = [];
+        this.lastSwipeHint = null;
+        this.pushHud();
+        return;
+      }
+      this.fadeRibbonPoints = [...this.swipePoints];
+      this.fadeRibbonAlpha = 1.0;
+      this.swipePoints = [];
+      this.mpShotSubmitted = true;
+      this.mpWaitingLabel = 'Shot sent · waiting for opponent keeper...';
+      sound.playAimLock();
+      this.callbacks.multiplayer.onSubmitShot(this.turnNumber, {
+        targetX: analyzed.targetX,
+        targetY: analyzed.targetY,
+        curveNormalized: analyzed.curveNormalized,
+        power: analyzed.power,
+      });
+      this.pushHud();
+      return;
+    }
 
     const plan = this.buildShotPlanFromSwipe(this.swipePoints);
     if (!plan) {
@@ -887,9 +1375,39 @@ export class ShootoutEngine {
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.step === 'CELEBRATION' && this.stepTimer > 1.1 && (e.key === ' ' || e.key === 'Enter')) {
+      e.preventDefault();
+      this.advanceFromCelebration();
+      return;
+    }
     if (this.step === 'RESULT' && (e.key === ' ' || e.key === 'Enter')) {
       e.preventDefault();
       this.advanceFromResult();
+      return;
+    }
+
+    if (
+      this.activeSide === 'OPP' &&
+      (this.step === 'DEFEND_CHOICE' || this.step === 'RUNUP')
+    ) {
+      if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+        e.preventDefault();
+        this.setDefendChoice(-1, this.step === 'DEFEND_CHOICE');
+      } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+        e.preventDefault();
+        this.setDefendChoice(1, this.step === 'DEFEND_CHOICE');
+      } else if (
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp' ||
+        e.key === 's' ||
+        e.key === 'S' ||
+        e.key === 'w' ||
+        e.key === 'W' ||
+        e.key === ' '
+      ) {
+        e.preventDefault();
+        this.setDefendChoice(0, this.step === 'DEFEND_CHOICE');
+      }
     }
   };
 
@@ -902,8 +1420,25 @@ export class ShootoutEngine {
     this.canvas.addEventListener('pointermove', this.handlePointerMove);
     this.canvas.addEventListener('pointerup', this.handlePointerUp);
     this.canvas.addEventListener('pointercancel', this.handlePointerCancel);
+    window.addEventListener('pointermove', this.handleDefendTrackpadMove);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('orientationchange', this.handleResize);
+    window.visualViewport?.addEventListener('resize', this.handleResize);
+
+    if (typeof ResizeObserver !== 'undefined' && this.canvas.parentElement) {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.resize();
+      });
+      this.resizeObserver.observe(this.canvas.parentElement);
+    }
+
+    this.postMountRafId = requestAnimationFrame(() => {
+      this.postMountRafId = null;
+      if (!this.destroyed) {
+        this.resize();
+      }
+    });
   }
 
   private detachEvents(): void {
@@ -911,14 +1446,28 @@ export class ShootoutEngine {
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
     this.canvas.removeEventListener('pointercancel', this.handlePointerCancel);
+    window.removeEventListener('pointermove', this.handleDefendTrackpadMove);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('orientationchange', this.handleResize);
+    window.visualViewport?.removeEventListener('resize', this.handleResize);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   // ===================== SIMULATION LOOP =====================
 
   private loop = (now: number): void => {
     if (this.destroyed) return;
+    const parent = this.canvas.parentElement;
+    if (parent) {
+      const rect = parent.getBoundingClientRect();
+      const pw = Math.max(320, Math.round(rect.width));
+      const ph = Math.max(240, Math.round(rect.height));
+      if (Math.abs(pw - this.width) > 1 || Math.abs(ph - this.height) > 1) {
+        this.resize();
+      }
+    }
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
     this.clock += dt;
@@ -976,17 +1525,62 @@ export class ShootoutEngine {
       // Keeper stays ready and subtly rocks weight left/right
       this.keeperX = Math.sin(this.keeperSwayPhase) * 0.11;
       this.keeperY = Math.abs(Math.sin(this.keeperSwayPhase * 2)) * 0.035;
+    } else if (this.step === 'DEFEND_CHOICE') {
+      // User controls goalkeeper directly with trackpad/mouse pad horizontal motion:
+      // slide left -> move left, slide right -> move right, do nothing -> stay still in center
+      const targetX = this.defendChoice * 0.62;
+      this.keeperX = lerp(this.keeperX, targetX, Math.min(1, dt * 11));
+      this.keeperY =
+        this.defendChoice === 0
+          ? 0.008
+          : Math.abs(Math.sin(this.keeperSwayPhase * 2)) * 0.025;
+
+      if (this.isMultiplayer) {
+        this.pushHud();
+      } else if (this.stepTimer >= this.defendCountdownDur) {
+        this.startAiOpponentRunup();
+      } else {
+        this.pushHud();
+      }
     } else if (this.step === 'RUNUP' && this.shot) {
-      // Run-up stride speed strictly reflects attacker's PAC rating (e.g. Mbappé 97 faster than Kane 62)
-      const pacNorm = clamp((this.attacker.stats.pac - 60) / 38, 0, 1);
-      const runDur = lerp(0.58, 0.38, pacNorm);
+      // Run-up stride speed strictly reflects player's PAC (or GK speed) rating across full range
+      const pacNorm = clamp((this.attacker.stats.pac - 30) / 68, 0, 1);
+      const runDur = this.activeSide === 'OPP' ? lerp(0.84, 0.52, pacNorm) : lerp(0.72, 0.38, pacNorm);
       this.attackerProgress = this.stepTimer / runDur;
 
-      if (this.attackerProgress > 0.65) {
+      if (this.activeSide === 'OPP' && !this.isMultiplayer) {
+        // Offline user goalkeeper tracks live Left/Stay/Right trackpad or button choice during opponent run-up
+        this.keeperX = lerp(this.keeperX, this.defendChoice * 0.68, Math.min(1, dt * 12));
+      } else if (this.attackerProgress > 0.65) {
         this.keeperX = lerp(0, this.shot.keeperDiveDir * 0.2, (this.attackerProgress - 0.65) / 0.35);
       }
 
       if (this.stepTimer >= runDur) {
+        // Offline mode: lock in user's latest Left/Stay/Right choice at exact moment of strike!
+        if (!this.isMultiplayer && this.activeSide === 'OPP' && this.shot.keeperDiveDir !== this.defendChoice) {
+          const updated = this.evaluateOutcome(
+            this.shot.finalX,
+            this.shot.finalY,
+            this.shot.curveNormalized,
+            this.shot.speedKmh,
+            this.shot.flightDuration,
+            this.defendChoice,
+            true
+          );
+          this.shot = {
+            ...this.shot,
+            outcome: updated.outcome,
+            label: updated.label,
+            keeperDiveDir: this.defendChoice,
+            keeperTargetX: updated.keeperTargetX,
+            keeperTargetY: updated.keeperTargetY,
+            keeperDelay: updated.keeperDelay,
+            postImpactType: updated.postImpactType,
+            postImpactX: updated.postImpactX,
+            postImpactY: updated.postImpactY,
+          };
+        }
+
         this.step = 'FLIGHT';
         this.stepTimer = 0;
         sound.playKick(Math.round(this.shot.power * 100));
@@ -1058,9 +1652,14 @@ export class ShootoutEngine {
         this.trail.push({ ...this.ballPos, age: 0 });
 
         if (this.stepTimer >= this.shot.flightDuration + 0.58) {
-          this.step = 'RESULT';
-          this.stepTimer = 0;
-          this.pushHud();
+          const completed = this.computeCompletedSummary();
+          if (completed && completed.winner !== 'DRAW') {
+            this.startVictoryCelebration(completed);
+          } else {
+            this.step = 'RESULT';
+            this.stepTimer = 0;
+            this.pushHud();
+          }
         }
       }
     } else if (this.step === 'RESULT') {
@@ -1080,6 +1679,8 @@ export class ShootoutEngine {
       if (this.stepTimer >= 1.95) {
         this.advanceFromResult();
       }
+    } else if (this.step === 'CELEBRATION' && this.celebration) {
+      this.updateCelebration(dt);
     }
   }
 
@@ -1090,7 +1691,11 @@ export class ShootoutEngine {
     const speedMs = s.speedKmh / 3.6;
 
     if (s.outcome === 'GOAL') {
-      this.goals += 1;
+      if (this.activeSide === 'USER') {
+        this.userGoals += 1;
+      } else {
+        this.oppGoals += 1;
+      }
       if (s.postImpactType !== 'none') {
         sound.playPostClang();
         this.postShake = 0.7;
@@ -1113,8 +1718,12 @@ export class ShootoutEngine {
       };
       this.spawnGoalConfetti(this.netImpactX, this.netImpactY, -0.35);
     } else if (s.outcome === 'SAVED') {
+      if (this.activeSide === 'OPP') {
+        this.userSaves += 1;
+        sound.playGoalRoar(); // crowd roar for user's big save!
+      }
       sound.playSave();
-      this.screenShake = 0.35;
+      this.screenShake = 0.38;
       const deflectDirX = s.keeperDiveDir === 0 ? (Math.random() < 0.5 ? -1 : 1) : s.keeperDiveDir;
       this.ballVel = {
         x: deflectDirX * (5.2 + Math.random() * 2.5),
@@ -1141,8 +1750,27 @@ export class ShootoutEngine {
       };
     }
 
+    if (this.isMultiplayer && this.mpPendingScores && this.mpPendingKickRecord && this.mpPendingAllKicks) {
+      this.userGoals = this.mpPendingScores.userGoals;
+      this.oppGoals = this.mpPendingScores.oppGoals;
+      this.userSaves = this.mpPendingScores.userSaves;
+      this.allKicks = [...this.mpPendingAllKicks];
+      this.userKicks = this.allKicks.filter((k) => k.side === 'USER');
+      this.oppKicks = this.allKicks.filter((k) => k.side === 'OPP');
+      this.pushHud();
+      return;
+    }
+
+    const shootingTeam = this.activeSide === 'USER' ? this.userTeam : this.oppTeam;
     const record: KickRecord = {
-      kickNumber: this.kickNumber,
+      kickNumber: this.turnNumber,
+      roundNumber: this.roundNumber,
+      side: this.activeSide,
+      teamName: shootingTeam.shortName,
+      teamCode: shootingTeam.code,
+      attackerName: this.attacker.name,
+      attackerNumber: this.attacker.number,
+      keeperName: this.keeper.name,
       outcome: s.outcome,
       label: s.label,
       speedKmh: s.speedKmh,
@@ -1151,8 +1779,14 @@ export class ShootoutEngine {
       targetX: s.finalX / GOAL_HALF_W,
       targetY: s.finalY / GOAL_H,
       keeperDiveDir: s.keeperDiveDir,
+      userSaved: this.activeSide === 'OPP' && s.outcome === 'SAVED',
     };
-    this.kicks.push(record);
+    this.allKicks.push(record);
+    if (this.activeSide === 'USER') {
+      this.userKicks.push(record);
+    } else {
+      this.oppKicks.push(record);
+    }
     this.pushHud();
   }
 
@@ -1211,16 +1845,378 @@ export class ShootoutEngine {
     }
   }
 
+  // ===================== VICTORY CELEBRATION & FIREWORKS =====================
+
+  private startVictoryCelebration(summary: MatchSummary): void {
+    const winningSide: TurnSide = summary.winner === 'OPP' ? 'OPP' : 'USER';
+    const winningTeam = winningSide === 'USER' ? this.userTeam : this.oppTeam;
+    const lastKick = this.allKicks[this.allKicks.length - 1];
+    const isScorerHero = lastKick?.outcome === 'GOAL';
+    const heroRole: 'SCORER' | 'KEEPER' = isScorerHero ? 'SCORER' : 'KEEPER';
+    const heroName = isScorerHero ? this.attacker.name : this.keeper.name;
+
+    const contactX = this.attacker.foot === 'Left' ? -0.34 : 0.34;
+    const startAttackerX = lerp(contactX, -0.15, 0.6);
+    const startAttackerZ = lerp(SPOT_Z + 0.36, SPOT_Z - 0.45, 0.68);
+
+    const heroX = isScorerHero
+      ? clamp(startAttackerX, -1.2, 1.2)
+      : clamp(this.keeperX, -2.2, 2.2);
+    const heroZ = isScorerHero ? SPOT_Z - 0.75 : 0.9;
+
+    const heroId = isScorerHero ? this.attacker.id : this.keeper.id;
+
+    // Select teammates from the winning club's squad (include GK if scorer won, otherwise outfield squad)
+    const eligibleTeammates = winningTeam.squad.filter((p) => {
+      if (p.id === heroId) return false;
+      const isGk = p.group === 'GK' || Boolean(p.gkStats);
+      if (isGk) {
+        return isScorerHero && p.isStartingGk;
+      }
+      return true;
+    });
+
+    const teammatePool = eligibleTeammates
+      .slice(0, 10)
+      .map((p) => squadPlayerToAttacker(p, winningTeam));
+
+    const runners: CelebrationRunner[] = teammatePool.map((mate, idx) => {
+      // Half sprint up from foreground/midfield behind the box, half surge in from left & right wings
+      const fromBack = idx % 2 === 0;
+      let startX: number;
+      let startZ: number;
+      if (fromBack) {
+        const lane = Math.floor(idx / 2);
+        const spread = [-2.9, 2.8, -1.4, 1.5, 0.1].map((v) => v * lerp(1, 0.68, this.portraitT));
+        startX = (spread[lane % spread.length] ?? 0) + (Math.random() - 0.5) * 0.5;
+        const backMinZ = lerp(13.8, SPOT_Z + 2.4, this.portraitT);
+        const backMaxZ = Math.max(backMinZ + 0.5, this.camZ - 1.6);
+        startZ = lerp(backMinZ, backMaxZ, (lane % 3) / 2) + Math.random() * 0.45;
+      } else {
+        const wingSide = idx % 4 === 1 ? -1 : 1;
+        const slot = Math.floor(idx / 2);
+        const wingDist = lerp(4.6, 2.9, this.portraitT);
+        startX = wingSide * (wingDist + (slot % 3) * lerp(0.95, 0.55, this.portraitT));
+        startZ = Math.min(this.camZ - 1.8, heroZ + 2.2 + (slot % 3) * 1.8 + Math.random() * 0.6);
+      }
+
+      // Surround the hero in a lively semicircular celebration huddle without overlapping hero
+      const angle = ((idx / Math.max(1, teammatePool.length)) * Math.PI * 1.55) - Math.PI * 0.78;
+      const radius = 0.82 + (idx % 3) * 0.42;
+      const targetX = clamp(heroX + Math.sin(angle) * radius * 1.25, -4.6, 4.6);
+      const targetZ = clamp(heroZ + Math.cos(angle) * radius * 0.85 + 0.35, 0.45, 11.2);
+
+      return {
+        attacker: mate,
+        x: startX,
+        y: 0,
+        z: startZ,
+        targetX,
+        targetZ,
+        speed: 4.5 + Math.random() * 1.7,
+        arrived: false,
+        phase: Math.random() * Math.PI * 2,
+        hopOffset: Math.random() * Math.PI * 2,
+        delay: idx * 0.045,
+      };
+    });
+
+    const reasonLabel = isScorerHero
+      ? `Winning Penalty · ${this.attacker.shortName}`
+      : lastKick?.outcome === 'SAVED'
+      ? `Championship Save · ${this.keeper.shortName}`
+      : `Shootout Clinched · ${this.keeper.shortName}`;
+
+    this.celebration = {
+      winningSide,
+      winningTeam,
+      heroRole,
+      heroName,
+      heroX,
+      heroZ,
+      keeperZ: 0.16,
+      attackerX: startAttackerX,
+      attackerZ: startAttackerZ,
+      runners,
+      rockets: [],
+      sparks: [],
+      rocketCooldown: 0.05,
+      fountainCooldown: 0.04,
+      flashAlpha: 0,
+      pendingSummary: summary,
+      hudInfo: {
+        winningSide,
+        winningTeamId: winningTeam.id,
+        winningTeamName: winningTeam.name,
+        winningTeamShortName: winningTeam.shortName,
+        winningTeamCode: winningTeam.code,
+        heroName,
+        heroRole,
+        reasonLabel,
+      },
+    };
+
+    this.step = 'CELEBRATION';
+    this.stepTimer = 0;
+
+    // Immediate opening salvo: crowd roar + fanfare + 2 firework launches + confetti
+    sound.playVictoryCelebration();
+    this.launchFireworkRocket(true);
+    this.launchFireworkRocket(true);
+    this.spawnGoalConfetti(heroX, 1.4, heroZ);
+    this.pushHud();
+  }
+
+  private launchFireworkRocket(instantHigh = false): void {
+    if (!this.celebration) return;
+    const boardTopY = Math.max(120, Math.floor(this.project(0, 1.15, -2.2).sy) + 12);
+    const minTargetY = Math.max(28, this.height * 0.08);
+    const maxTargetY = Math.max(minTargetY + 34, boardTopY * 0.78);
+    const targetY = lerp(minTargetY, maxTargetY, Math.random());
+
+    const startX = lerp(this.width * 0.14, this.width * 0.86, Math.random());
+    const startY = instantHigh ? lerp(targetY + 36, boardTopY * 0.92, 0.45) : boardTopY - 4;
+    const team = this.celebration.winningTeam;
+    const palette = [
+      team.kit.primary,
+      team.kit.secondary,
+      '#FACC15',
+      '#FB923C',
+      '#38BDF8',
+      '#4ADE80',
+      '#F472B6',
+      '#FFFFFF',
+    ];
+    const color = palette[Math.floor(Math.random() * palette.length)];
+    const secondary = palette[Math.floor(Math.random() * palette.length)];
+
+    this.celebration.rockets.push({
+      sx: startX,
+      sy: startY,
+      vx: (Math.random() - 0.5) * 75,
+      vy: -(390 + Math.random() * 160),
+      targetY,
+      color,
+      secondary,
+      trail: [{ x: startX, y: startY }],
+      burstKind: Math.random() < 0.65 ? 'crackerCluster' : 'starburst',
+    });
+  }
+
+  private explodeFireworkRocket(r: FireworkRocket): void {
+    if (!this.celebration) return;
+    const isCluster = r.burstKind === 'crackerCluster';
+    const count = isCluster ? 34 : 44;
+
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.18;
+      const spd = (isCluster ? 95 : 120) + Math.random() * 165;
+      const hasCracker = isCluster && i % 5 === 0;
+      this.celebration.sparks.push({
+        sx: r.sx,
+        sy: r.sy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 20,
+        life: 0,
+        maxLife: 0.72 + Math.random() * 0.48,
+        size: 2.6 + Math.random() * 2.4,
+        color: i % 3 === 0 ? '#FFFFFF' : i % 2 === 0 ? r.color : r.secondary,
+        isCrackerFlash: hasCracker,
+        secondaryPopTime: hasCracker ? 0.16 + Math.random() * 0.24 : undefined,
+        hasPopped: false,
+      });
+    }
+
+    this.celebration.flashAlpha = Math.min(0.32, this.celebration.flashAlpha + 0.16);
+    sound.playFireworkBurst(0.85 + Math.random() * 0.3, isCluster);
+  }
+
+  private updateCelebration(dt: number): void {
+    const cel = this.celebration;
+    if (!cel) return;
+
+    // Settle ball on grass cleanly
+    if (this.ballPos.y > BALL_RADIUS || Math.abs(this.ballVel.y) > 0.12) {
+      this.ballVel.y -= 9.8 * dt;
+      this.ballPos.x += this.ballVel.x * dt;
+      this.ballPos.y += this.ballVel.y * dt;
+      this.ballPos.z += this.ballVel.z * dt;
+      if (this.ballPos.y < BALL_RADIUS) {
+        this.ballPos.y = BALL_RADIUS;
+        this.ballVel.y *= -0.42;
+        this.ballVel.x *= 0.76;
+        this.ballVel.z *= 0.76;
+      }
+    }
+
+    // Animate hero position & pose
+    if (cel.heroRole === 'KEEPER') {
+      this.keeperDiveAmount = lerp(this.keeperDiveAmount, 0, Math.min(1, dt * 6));
+      this.keeperDiveAngle = lerp(this.keeperDiveAngle, 0, Math.min(1, dt * 6));
+      this.keeperX = lerp(this.keeperX, cel.heroX, Math.min(1, dt * 3.8));
+      cel.keeperZ = lerp(cel.keeperZ, cel.heroZ, Math.min(1, dt * 3.2));
+      this.keeperY = Math.abs(Math.sin(this.clock * 7.2)) * 0.15;
+    } else {
+      // Scorer celebrates around heroX, heroZ; defeated keeper stands/kneels near goal line
+      cel.attackerX = lerp(cel.attackerX, cel.heroX, Math.min(1, dt * 3.5));
+      cel.attackerZ = lerp(cel.attackerZ, cel.heroZ, Math.min(1, dt * 3.5));
+      this.keeperDiveAmount = lerp(this.keeperDiveAmount, 0.2, Math.min(1, dt * 3));
+      this.keeperDiveAngle = lerp(this.keeperDiveAngle, 0, Math.min(1, dt * 4));
+      this.keeperY = 0;
+    }
+
+    // Animate all winning teammates sprinting toward hero & celebrating on arrival
+    for (const runner of cel.runners) {
+      if (this.stepTimer < runner.delay) continue;
+      if (!runner.arrived) {
+        const dx = runner.targetX - runner.x;
+        const dz = runner.targetZ - runner.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist <= 0.16) {
+          runner.arrived = true;
+          runner.x = runner.targetX;
+          runner.z = runner.targetZ;
+        } else {
+          const stepDist = Math.min(dist, runner.speed * dt);
+          runner.x += (dx / dist) * stepDist;
+          runner.z += (dz / dist) * stepDist;
+          runner.phase += dt * 15;
+          runner.y = Math.abs(Math.sin(runner.phase)) * 0.06;
+        }
+      } else {
+        runner.hopOffset += dt * 7.5;
+        runner.y = Math.abs(Math.sin(runner.hopOffset)) * 0.14;
+      }
+    }
+
+    // Launch periodic aerial fireworks & crackers
+    cel.rocketCooldown -= dt;
+    if (cel.rocketCooldown <= 0 && this.stepTimer < this.celebrationDuration - 0.55) {
+      this.launchFireworkRocket(false);
+      if (Math.random() < 0.35) {
+        this.launchFireworkRocket(false);
+      }
+      cel.rocketCooldown = 0.32 + Math.random() * 0.34;
+    }
+
+    // Emit stadium perimeter cracker fountains behind ad boards
+    cel.fountainCooldown -= dt;
+    if (cel.fountainCooldown <= 0 && this.stepTimer < this.celebrationDuration - 0.4) {
+      cel.fountainCooldown = 0.11;
+      const bases = [-5.4, -2.7, 2.7, 5.4];
+      const bx = bases[Math.floor(Math.random() * bases.length)];
+      for (let i = 0; i < 4; i++) {
+        this.particles.push({
+          x: bx + (Math.random() - 0.5) * 0.25,
+          y: 1.12,
+          z: -2.28,
+          vx: (Math.random() - 0.5) * 1.8,
+          vy: 3.6 + Math.random() * 2.8,
+          vz: (Math.random() - 0.5) * 0.8,
+          life: 0,
+          maxLife: 0.48 + Math.random() * 0.32,
+          size: 3 + Math.random() * 2.5,
+          color: i % 2 === 0 ? '#FEF08A' : cel.winningTeam.kit.primary,
+          kind: 'spark',
+        });
+      }
+    }
+
+    cel.flashAlpha = Math.max(0, cel.flashAlpha - dt * 1.6);
+
+    // Update ascending firework rockets
+    for (let i = cel.rockets.length - 1; i >= 0; i--) {
+      const r = cel.rockets[i];
+      r.sx += r.vx * dt;
+      r.sy += r.vy * dt;
+      r.vy += 120 * dt;
+      r.trail.push({ x: r.sx, y: r.sy });
+      if (r.trail.length > 9) r.trail.shift();
+
+      if (r.sy <= r.targetY || r.vy >= -40) {
+        this.explodeFireworkRocket(r);
+        cel.rockets.splice(i, 1);
+      }
+    }
+
+    // Update bursting firework & secondary cracker sparks
+    for (let i = cel.sparks.length - 1; i >= 0; i--) {
+      const sp = cel.sparks[i];
+      sp.life += dt;
+      if (sp.life >= sp.maxLife) {
+        cel.sparks.splice(i, 1);
+        continue;
+      }
+      sp.vx *= 1 - 1.9 * dt;
+      sp.vy = sp.vy * (1 - 1.6 * dt) + 155 * dt;
+      sp.sx += sp.vx * dt;
+      sp.sy += sp.vy * dt;
+
+      if (
+        sp.isCrackerFlash &&
+        !sp.hasPopped &&
+        sp.secondaryPopTime !== undefined &&
+        sp.life >= sp.secondaryPopTime
+      ) {
+        sp.hasPopped = true;
+        sound.playCrackerPop(0, 0.9 + Math.random() * 0.5, 0.55);
+        for (let j = 0; j < 7; j++) {
+          const a = (j / 7) * Math.PI * 2 + Math.random() * 0.4;
+          const v = 55 + Math.random() * 75;
+          cel.sparks.push({
+            sx: sp.sx,
+            sy: sp.sy,
+            vx: Math.cos(a) * v,
+            vy: Math.sin(a) * v,
+            life: 0,
+            maxLife: 0.22 + Math.random() * 0.14,
+            size: 2.2,
+            color: '#FEF9C3',
+            isCrackerFlash: false,
+          });
+        }
+      }
+    }
+
+    if (this.stepTimer >= this.celebrationDuration) {
+      this.advanceFromCelebration();
+    }
+  }
+
   private pushHud(): void {
+    let defendCountdown = 0;
+    if (this.step === 'DEFEND_CHOICE') {
+      if (this.isMultiplayer) {
+        defendCountdown = this.mpDefendDeadlineMs
+          ? clamp((this.mpDefendDeadlineMs - Date.now()) / 3500, 0, 1)
+          : 1;
+      } else {
+        defendCountdown = clamp(1 - this.stepTimer / this.defendCountdownDur, 0, 1);
+      }
+    }
+
     this.callbacks.onHudUpdate({
-      kickNumber: this.kickNumber,
-      totalKicks: TOTAL_KICKS,
-      goals: this.goals,
+      turnNumber: this.turnNumber,
+      roundNumber: this.roundNumber,
+      totalRounds: TOTAL_KICKS,
+      isSuddenDeath: this.roundNumber > TOTAL_KICKS,
+      activeSide: this.activeSide,
+      firstShooter: this.firstShooter,
+      userGoals: this.userGoals,
+      oppGoals: this.oppGoals,
+      userKicks: [...this.userKicks],
+      oppKicks: [...this.oppKicks],
+      currentAttacker: this.attacker,
+      currentKeeper: this.keeper,
       step: this.step,
-      lastKick: this.kicks.length > 0 ? this.kicks[this.kicks.length - 1] : null,
-      kicks: [...this.kicks],
+      lastKick: this.allKicks.length > 0 ? this.allKicks[this.allKicks.length - 1] : null,
       isSwiping: this.isSwiping,
       lastSwipeHint: this.lastSwipeHint,
+      defendChoice: this.defendChoice,
+      defendCountdown,
+      userLockedChoice: this.userLockedChoice,
+      mpWaitingLabel: this.mpWaitingLabel,
+      celebration: this.step === 'CELEBRATION' ? this.celebration?.hudInfo ?? null : null,
     });
   }
 
@@ -1236,16 +2232,24 @@ export class ShootoutEngine {
     }
 
     this.drawDaylightCrowdBackdrop(ctx);
+    if (this.step === 'CELEBRATION' && this.celebration) {
+      this.drawFireworks(ctx);
+    }
     this.drawPitch(ctx);
     this.drawAdvertisingBoards(ctx);
     this.drawSidelineDetails(ctx);
     this.drawGoalBackAndNet(ctx);
     this.drawGoalFrame(ctx);
-    this.drawGoalkeeper(ctx);
-    this.drawBallTrail(ctx);
-    this.drawBallShadow(ctx);
-    this.drawBall(ctx);
-    this.drawAttacker(ctx);
+
+    if (this.step === 'CELEBRATION' && this.celebration) {
+      this.drawCelebrationScene(ctx);
+    } else {
+      this.drawGoalkeeper(ctx);
+      this.drawBallTrail(ctx);
+      this.drawBallShadow(ctx);
+      this.drawBall(ctx);
+      this.drawAttacker(ctx);
+    }
     this.drawParticles(ctx);
 
     // Live swipe ribbon when dragging or shortly after release
@@ -1256,6 +2260,179 @@ export class ShootoutEngine {
     }
 
     ctx.restore();
+  }
+
+  private drawFireworks(ctx: CanvasRenderingContext2D): void {
+    const cel = this.celebration;
+    if (!cel) return;
+    const boardTopY = Math.max(120, Math.floor(this.project(0, 1.15, -2.2).sy) + 12);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, this.width, boardTopY + 12);
+    ctx.clip();
+
+    // Subtle celebration sky glow flash on bursts
+    if (cel.flashAlpha > 0.01) {
+      ctx.fillStyle = `rgba(255, 244, 196, ${cel.flashAlpha})`;
+      ctx.fillRect(0, 0, this.width, boardTopY + 12);
+    }
+
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Ascending rockets & bright exhaust tails
+    for (const r of cel.rockets) {
+      if (r.trail.length >= 2) {
+        ctx.strokeStyle = '#FDE68A';
+        ctx.lineWidth = 2.6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(r.trail[0].x, r.trail[0].y);
+        for (let i = 1; i < r.trail.length; i++) {
+          ctx.lineTo(r.trail[i].x, r.trail[i].y);
+        }
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(r.sx, r.sy, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Bursting firework plumes & popping cracker sparks
+    for (const sp of cel.sparks) {
+      const alpha = clamp(1 - sp.life / sp.maxLife, 0, 1);
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = sp.color;
+      ctx.strokeStyle = sp.color;
+
+      // Glowing streak tail
+      ctx.lineWidth = Math.max(1.2, sp.size * 0.72 * alpha);
+      ctx.beginPath();
+      ctx.moveTo(sp.sx, sp.sy);
+      ctx.lineTo(sp.sx - sp.vx * 0.032, sp.sy - sp.vy * 0.032);
+      ctx.stroke();
+
+      // Core spark / cracker flare
+      ctx.beginPath();
+      ctx.arc(sp.sx, sp.sy, Math.max(1.2, sp.size * (0.65 + 0.35 * alpha)), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  private drawCelebrationScene(ctx: CanvasRenderingContext2D): void {
+    const cel = this.celebration;
+    if (!cel) return;
+
+    type SceneItem = { z: number; draw: () => void };
+    const items: SceneItem[] = [];
+
+    // Ball & ball shadow
+    items.push({
+      z: this.ballPos.z,
+      draw: () => {
+        this.drawBallShadow(ctx);
+        this.drawBall(ctx);
+      },
+    });
+
+    // Goalkeeper (either celebrating hero or deflated losing keeper)
+    items.push({
+      z: cel.keeperZ,
+      draw: () => {
+        const p = this.project(this.keeperX, this.keeperY, cel.keeperZ);
+        const sh = this.project(this.keeperX, 0.01, cel.keeperZ);
+        const s = p.scale;
+
+        ctx.save();
+        const shRx = s * 0.48;
+        const shRy = s * 0.095;
+        const shGrad = ctx.createRadialGradient(
+          sh.sx + s * 0.08,
+          sh.sy + s * 0.01,
+          shRx * 0.12,
+          sh.sx + s * 0.08,
+          sh.sy + s * 0.01,
+          shRx
+        );
+        shGrad.addColorStop(0, 'rgba(8, 24, 6, 0.38)');
+        shGrad.addColorStop(1, 'rgba(8, 24, 6, 0)');
+        ctx.fillStyle = shGrad;
+        ctx.beginPath();
+        ctx.ellipse(sh.sx + s * 0.08, sh.sy + s * 0.01, shRx, shRy, 0.04, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        drawRealisticGoalkeeper(
+          ctx,
+          this.keeper,
+          p.sx,
+          p.sy,
+          s,
+          this.keeperDiveAmount,
+          this.keeperDiveAngle,
+          false,
+          this.clock * 4.5,
+          cel.heroRole === 'KEEPER' ? 1 : 0
+        );
+      },
+    });
+
+    // Last penalty taker (either celebrating SCORER hero or dejected shooter)
+    items.push({
+      z: cel.attackerZ,
+      draw: () => {
+        const isHero = cel.heroRole === 'SCORER';
+        const hopY = isHero ? Math.abs(Math.sin(this.clock * 7.8)) * 0.16 : 0;
+        const p = this.project(cel.attackerX, hopY, cel.attackerZ);
+        const stride = isHero ? Math.sin(this.clock * 8) * 0.25 : 0;
+        drawRealisticAttacker(
+          ctx,
+          this.attacker,
+          p.sx,
+          p.sy,
+          p.scale,
+          stride,
+          0,
+          isHero ? 0 : 0.08,
+          isHero ? 1 : 0
+        );
+      },
+    });
+
+    // Winning teammates sprinting toward hero & celebrating around them
+    for (const runner of cel.runners) {
+      items.push({
+        z: runner.z,
+        draw: () => {
+          const p = this.project(runner.x, runner.y, runner.z);
+          const stride = runner.arrived
+            ? Math.sin(runner.hopOffset) * 0.2
+            : Math.sin(runner.phase) * 0.95;
+          const celArms = runner.arrived ? 1 : 0.45;
+          const tilt = runner.arrived ? 0 : -0.09;
+          drawRealisticAttacker(
+            ctx,
+            runner.attacker,
+            p.sx,
+            p.sy,
+            p.scale,
+            stride,
+            0,
+            tilt,
+            celArms
+          );
+        },
+      });
+    }
+
+    // Strict far-to-near painter's order (smaller z = further from camera at CAM_Z=22)
+    items.sort((a, b) => a.z - b.z);
+    for (const item of items) {
+      item.draw();
+    }
   }
 
   private drawDaylightCrowdBackdrop(ctx: CanvasRenderingContext2D): void {
@@ -1276,8 +2453,13 @@ export class ShootoutEngine {
       let dh = boardTopY;
 
       if (cropAspect > targetAspect) {
-        dw = boardTopY * cropAspect;
+        // On portrait phones, cap horizontal zoom so the stadium stands never blow up 300%;
+        // fill the upper stadium roof/sky area smoothly above the stands.
+        const maxDw = this.width * 1.65;
+        dw = Math.min(boardTopY * cropAspect, maxDw);
+        dh = dw / cropAspect;
         dx = (this.width - dw) * 0.5;
+        dy = boardTopY - dh;
       } else {
         dh = this.width / cropAspect;
         dy = boardTopY - dh;
@@ -1290,10 +2472,28 @@ export class ShootoutEngine {
       ctx.rect(0, 0, this.width, boardTopY);
       ctx.clip();
 
+      // Atmospheric sky / roof backdrop visible above stands on tall portrait screens
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, boardTopY);
+      skyGrad.addColorStop(0, '#162333');
+      skyGrad.addColorStop(0.55, '#2A3B4E');
+      skyGrad.addColorStop(1, '#4A5B6B');
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(0, 0, this.width, boardTopY);
+
       // Telephoto broadcast depth-of-field & tonal cohesion grade so crowd matches foreground players seamlessly
       ctx.filter = 'blur(3.6px) saturate(0.72) contrast(0.86) brightness(0.95)';
       ctx.drawImage(img, 0, srcY, srcW, srcH, dx - pad, dy - pad, dw + pad * 2, dh + pad * 2);
       ctx.filter = 'none';
+
+      // Soften the top seam where portrait stadium roof meets the sky backdrop
+      if (dy > 0) {
+        const seamGrad = ctx.createLinearGradient(0, Math.max(0, dy - 26), 0, dy + 42);
+        seamGrad.addColorStop(0, 'rgba(30, 44, 60, 0.96)');
+        seamGrad.addColorStop(0.55, 'rgba(30, 44, 60, 0.55)');
+        seamGrad.addColorStop(1, 'rgba(30, 44, 60, 0)');
+        ctx.fillStyle = seamGrad;
+        ctx.fillRect(0, Math.max(0, dy - 26), this.width, 68);
+      }
 
       // Soft sunlit stadium atmospheric haze (matches upper-left golden daylight on players & pitch)
       const haze = ctx.createLinearGradient(0, 0, this.width * 0.8, boardTopY);
@@ -1344,7 +2544,8 @@ export class ShootoutEngine {
     ctx.fillRect(0, topY, w, h - topY);
 
     // Horizontal mowed turf bands in crisp perspective
-    for (let z = -2.2; z < 16; z += 1.45) {
+    const maxTurfZ = Math.min(16, this.camZ - 1.6);
+    for (let z = -2.2; z < maxTurfZ; z += 1.45) {
       const idx = Math.floor((z + 2.2) / 1.45);
       const pBL = this.project(-30, 0, z);
       const pBR = this.project(30, 0, z);
@@ -1759,7 +2960,40 @@ export class ShootoutEngine {
     ctx.fill();
     ctx.restore();
 
-    const readyStance = this.step === 'SWIPE';
+    const readyStance = this.step === 'SWIPE' || this.step === 'DEFEND_CHOICE';
+
+    // Subtle interactive Left / Stay / Right goal zone glow when user is defending
+    if (this.step === 'DEFEND_CHOICE') {
+      const highlightZone: KeeperChoice = this.defendChoice;
+      const drawZone = (zone: KeeperChoice, xMin: number, xMax: number) => {
+        const active = highlightZone === zone;
+        const bl = this.project(xMin, 0.02, -0.05);
+        const br = this.project(xMax, 0.02, -0.05);
+        const tr = this.project(xMax, GOAL_H, -0.05);
+        const tl = this.project(xMin, GOAL_H, -0.05);
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(tl.sx, tl.sy);
+        ctx.lineTo(tr.sx, tr.sy);
+        ctx.lineTo(br.sx, br.sy);
+        ctx.lineTo(bl.sx, bl.sy);
+        ctx.closePath();
+        ctx.fillStyle = active
+          ? 'rgba(16, 185, 129, 0.22)'
+          : 'rgba(255, 255, 255, 0.04)';
+        ctx.fill();
+        if (active) {
+          ctx.strokeStyle = 'rgba(52, 211, 153, 0.55)';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+        ctx.restore();
+      };
+      drawZone(-1, -GOAL_HALF_W + 0.08, -GOAL_HALF_W * 0.34);
+      drawZone(0, -GOAL_HALF_W * 0.33, GOAL_HALF_W * 0.33);
+      drawZone(1, GOAL_HALF_W * 0.34, GOAL_HALF_W - 0.08);
+    }
+
     drawRealisticGoalkeeper(
       ctx,
       this.keeper,
@@ -1777,7 +3011,7 @@ export class ShootoutEngine {
       const hFactor = this.keeper.appearance.heightM / 1.92;
       const headTopY = p.sy - s * 1.62 * hFactor + Math.sin(this.clock * 4) * 2.5;
       ctx.save();
-      ctx.fillStyle = '#10B981';
+      ctx.fillStyle = this.activeSide === 'OPP' ? '#38BDF8' : '#10B981';
       ctx.strokeStyle = 'rgba(0,0,0,0.6)';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
@@ -1791,16 +3025,17 @@ export class ShootoutEngine {
     }
 
     // Keeper surname label cleanly on the grass right below boots
-    if (this.step === 'SWIPE' || this.step === 'RUNUP') {
+    if (readyStance || this.step === 'RUNUP') {
       const lastName = this.keeper.name.split(' ').slice(-1)[0];
+      const fontSize = this.width < 520 ? 11 : 13;
       ctx.save();
-      ctx.font = '700 13px "Plus Jakarta Sans", sans-serif';
+      ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
-      ctx.fillText(lastName, sh.sx + 1, sh.sy + 9);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+      ctx.fillText(lastName, sh.sx + 1, sh.sy + 6);
       ctx.fillStyle = '#FFFFFF';
-      ctx.fillText(lastName, sh.sx, sh.sy + 8);
+      ctx.fillText(lastName, sh.sx, sh.sy + 5);
       ctx.restore();
     }
   }
@@ -1956,8 +3191,8 @@ export class ShootoutEngine {
 
   private drawAttacker(ctx: CanvasRenderingContext2D): void {
     // Frame attacker cleanly on the foreground RIGHT (matching shootout.jpg)
-    const startX = 2.3;
-    const startZ = 11.2;
+    const startX = lerp(2.3, 0.78, this.portraitT);
+    const startZ = lerp(11.2, 10.9, this.portraitT);
     const contactX = this.attacker.foot === 'Left' ? -0.34 : 0.34;
     const contactZ = SPOT_Z + 0.36;
 

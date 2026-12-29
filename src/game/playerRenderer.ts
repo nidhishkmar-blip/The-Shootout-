@@ -133,6 +133,12 @@ function fillKitPattern(
     ctx.lineTo(-halfW - 2, topY + h * 0.36);
     ctx.closePath();
     ctx.fill();
+  } else if (kit.pattern === 'hoops') {
+    ctx.fillStyle = kit.secondary;
+    const bandH = h / 6;
+    ctx.fillRect(-halfW - 2, topY + bandH * 1.1, w + 4, bandH * 0.9);
+    ctx.fillRect(-halfW - 2, topY + bandH * 3.1, w + 4, bandH * 0.9);
+    ctx.fillRect(-halfW - 2, topY + bandH * 5.0, w + 4, bandH * 0.9);
   }
 
   // Subtle vertical fabric lighting (shoulder sunlight + waist tuck shadow)
@@ -307,6 +313,81 @@ function drawHair(
     ctx.quadraticCurveTo(0, headY + hr * 0.28, -hr * 0.94, headY + hr * 0.2);
     ctx.closePath();
     ctx.fill();
+  } else if (hairStyle === 'braids') {
+    // Tight cornrow crown & hanging braids/dreads (Vinícius Jr., Leão, Camavinga, Saka-style texture)
+    ctx.fillStyle = hairColor;
+    ctx.beginPath();
+    ctx.ellipse(0, headY - hr * 0.28, hr * 0.94, hr * 0.72, 0, Math.PI * 0.85, Math.PI * 2.15);
+    ctx.fill();
+    if (view === 'back') {
+      const strands = 9;
+      for (let i = 0; i < strands; i++) {
+        const bx = lerpNum(-hr * 0.74, hr * 0.74, i / (strands - 1));
+        const len = hr * (0.95 + (i % 3) * 0.18);
+        ctx.strokeStyle = i % 3 === 1 && hairHighlight ? hairHighlight : hairColor;
+        ctx.lineWidth = Math.max(1.8, hr * 0.18);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(bx, headY - hr * 0.32);
+        ctx.quadraticCurveTo(bx * 1.06, headY + len * 0.35, bx * 0.98, headY + len * 0.82);
+        ctx.stroke();
+      }
+    } else {
+      for (let i = -3; i <= 3; i++) {
+        ctx.fillStyle = i % 2 === 0 ? hairColor : hairHighlight ?? hairColor;
+        ctx.beginPath();
+        ctx.arc(i * hr * 0.22, headY - hr * 0.58 + Math.abs(i) * hr * 0.08, hr * 0.16, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else if (hairStyle === 'bald') {
+    // Smooth shaved head with soft specular crown highlight
+    const sheen = ctx.createRadialGradient(-hr * 0.28, headY - hr * 0.45, hr * 0.05, 0, headY - hr * 0.2, hr * 0.9);
+    sheen.addColorStop(0, 'rgba(255,255,255,0.22)');
+    sheen.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = sheen;
+    ctx.beginPath();
+    ctx.ellipse(0, headY - hr * 0.2, hr * 0.86, hr * 0.78, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+  } else if (hairStyle === 'ponytail') {
+    ctx.fillStyle = hairColor;
+    ctx.beginPath();
+    ctx.ellipse(0, headY - hr * 0.22, hr * 0.96, hr * 0.82, 0, Math.PI * 0.85, Math.PI * 2.15);
+    ctx.fill();
+    if (view === 'back') {
+      ctx.strokeStyle = '#111827';
+      ctx.lineWidth = Math.max(1.5, hr * 0.14);
+      ctx.beginPath();
+      ctx.ellipse(0, headY + hr * 0.02, hr * 0.26, hr * 0.12, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = hairColor;
+      ctx.beginPath();
+      ctx.moveTo(-hr * 0.24, headY + hr * 0.04);
+      ctx.quadraticCurveTo(-hr * 0.36, headY + hr * 0.9, -hr * 0.06, headY + hr * 1.4);
+      ctx.quadraticCurveTo(hr * 0.18, headY + hr * 0.95, hr * 0.24, headY + hr * 0.04);
+      ctx.closePath();
+      ctx.fill();
+    }
+  } else if (hairStyle === 'headband') {
+    // Long flowing hair with athletic hairband (Griezmann / Modrić / Núñez)
+    ctx.fillStyle = hairColor;
+    ctx.beginPath();
+    ctx.ellipse(0, headY - hr * 0.24, hr * 1.0, hr * 0.82, 0, Math.PI * 0.8, Math.PI * 2.2);
+    ctx.fill();
+    if (view === 'back') {
+      ctx.beginPath();
+      ctx.moveTo(-hr * 0.88, headY - hr * 0.05);
+      ctx.quadraticCurveTo(-hr * 0.78, headY + hr * 0.75, 0, headY + hr * 0.88);
+      ctx.quadraticCurveTo(hr * 0.78, headY + hr * 0.75, hr * 0.88, headY - hr * 0.05);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.strokeStyle = hairHighlight ?? '#1E293B';
+    ctx.lineWidth = Math.max(1.8, hr * 0.16);
+    ctx.beginPath();
+    ctx.moveTo(-hr * 0.9, headY - hr * 0.24);
+    ctx.quadraticCurveTo(0, headY - hr * 0.34, hr * 0.9, headY - hr * 0.24);
+    ctx.stroke();
   } else {
     const grad = ctx.createLinearGradient(-hr, headY - hr, hr, headY + hr * 0.3);
     grad.addColorStop(0, 'rgba(255,255,255,0.16)');
@@ -387,7 +468,8 @@ export function drawRealisticAttacker(
   baseScale: number,
   stride: number,
   kickSwing: number,
-  bodyTilt: number
+  bodyTilt: number,
+  celebrateArms = 0
 ): void {
   const heightFactor = attacker.appearance.heightM / 1.84;
   const s = baseScale * 0.94 * heightFactor;
@@ -475,15 +557,16 @@ export function drawRealisticAttacker(
   // === ARMS (Seamless shoulders -> biceps -> elbows -> forearms -> hands) ===
   const shX = s * 0.255 * b.shoulder;
   const shY = -s * 1.44;
-  const lElbowX = -shX - s * 0.08;
-  const lElbowY = -s * 1.2 + stride * s * 0.05;
-  const lHandX = -shX - s * 0.095 - Math.abs(stride) * s * 0.04;
-  const lHandY = -s * 0.94 + stride * s * 0.07;
+  const cel = Math.max(0, Math.min(1, celebrateArms));
+  const lElbowX = lerpNum(-shX - s * 0.08, -shX - s * 0.14, cel);
+  const lElbowY = lerpNum(-s * 1.2 + stride * s * 0.05, -s * 1.66 + stride * s * 0.04, cel);
+  const lHandX = lerpNum(-shX - s * 0.095 - Math.abs(stride) * s * 0.04, -shX - s * 0.2, cel);
+  const lHandY = lerpNum(-s * 0.94 + stride * s * 0.07, -s * 1.98 + stride * s * 0.06, cel);
 
-  const rElbowX = shX + s * 0.08;
-  const rElbowY = -s * 1.2 - stride * s * 0.05;
-  const rHandX = shX + s * 0.095 + Math.abs(stride) * s * 0.04;
-  const rHandY = -s * 0.94 - stride * s * 0.07;
+  const rElbowX = lerpNum(shX + s * 0.08, shX + s * 0.14, cel);
+  const rElbowY = lerpNum(-s * 1.2 - stride * s * 0.05, -s * 1.66 - stride * s * 0.04, cel);
+  const rHandX = lerpNum(shX + s * 0.095 + Math.abs(stride) * s * 0.04, shX + s * 0.2, cel);
+  const rHandY = lerpNum(-s * 0.94 - stride * s * 0.07, -s * 1.98 - stride * s * 0.06, cel);
 
   // Bare biceps & forearms drawn first (solid, zero holes!)
   drawSolidSegment(ctx, -shX, shY, lElbowX, lElbowY, s * 0.062 * b.arm, s * 0.048 * b.arm, attacker.skinTone);
@@ -619,7 +702,8 @@ export function drawRealisticGoalkeeper(
   diveAmount: number,
   diveAngle: number,
   readyStance: boolean,
-  swayPhase: number
+  swayPhase: number,
+  celebrateAmount = 0
 ): void {
   const heightFactor = keeper.appearance.heightM / 1.92;
   const s = baseScale * 1.02 * heightFactor;
@@ -671,15 +755,20 @@ export function drawRealisticGoalkeeper(
   // === LONG-SLEEVED ARMS & PADDED GLOVES ===
   const shX = s * 0.24 * b.shoulder;
   const shY = -s * 0.26 + crouch;
-  const handX = s * (readyStance ? 0.68 : 0.72 + diveAmount * 0.22);
-  const handY = readyStance
+  const celGk = Math.max(0, Math.min(1, celebrateAmount));
+  const baseHandX = s * (readyStance ? 0.68 : 0.72 + diveAmount * 0.22);
+  const baseHandY = readyStance
     ? -s * (0.28 + Math.sin(swayPhase * 2) * 0.035)
     : -s * (0.56 + diveAmount * 0.22);
+  const celHandX = s * (0.44 + Math.sin(swayPhase * 1.8) * 0.06);
+  const celHandY = -s * (0.94 + Math.sin(swayPhase * 2.2) * 0.06);
+  const handX = lerpNum(baseHandX, celHandX, celGk);
+  const handY = lerpNum(baseHandY, celHandY, celGk);
 
   const lElbX = lerpNum(-shX, -handX, 0.52);
-  const lElbY = lerpNum(shY, handY, 0.52) + (readyStance ? s * 0.05 : 0);
+  const lElbY = lerpNum(shY, handY, 0.52) + (readyStance && celGk < 0.2 ? s * 0.05 : 0);
   const rElbX = lerpNum(shX, handX, 0.52);
-  const rElbY = lerpNum(shY, handY, 0.52) + (readyStance ? s * 0.05 : 0);
+  const rElbY = lerpNum(shY, handY, 0.52) + (readyStance && celGk < 0.2 ? s * 0.05 : 0);
 
   drawSolidSegment(ctx, -shX, shY, lElbX, lElbY, s * 0.075 * b.arm, s * 0.055 * b.arm, kit.primary);
   drawSolidSegment(ctx, lElbX, lElbY, -handX, handY, s * 0.055 * b.arm, s * 0.044, kit.primary);
@@ -784,9 +873,14 @@ export function drawRealisticGoalkeeper(
   if (beard !== 'none') {
     ctx.save();
     ctx.fillStyle = keeper.hairColor;
-    ctx.globalAlpha = beard === 'stubble' ? 0.24 : beard === 'trimmed' ? 0.58 : 0.82;
+    ctx.globalAlpha =
+      beard === 'stubble' ? 0.24 : beard === 'trimmed' ? 0.58 : beard === 'goatee' ? 0.7 : 0.82;
     ctx.beginPath();
-    ctx.ellipse(0, headY + hr * 0.56, hr * 0.72, hr * (beard === 'full' ? 0.48 : 0.38), 0, 0, Math.PI);
+    if (beard === 'goatee') {
+      ctx.ellipse(0, headY + hr * 0.64, hr * 0.34, hr * 0.3, 0, 0, Math.PI * 2);
+    } else {
+      ctx.ellipse(0, headY + hr * 0.56, hr * 0.72, hr * (beard === 'full' ? 0.48 : 0.38), 0, 0, Math.PI);
+    }
     ctx.fill();
     ctx.fillRect(-hr * 0.3, headY + hr * 0.4, hr * 0.6, hr * 0.09);
     ctx.restore();

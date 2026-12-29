@@ -4,6 +4,7 @@
 class ShootoutSound {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private celebrationGain: GainNode | null = null;
   private muted = false;
 
   public isMuted(): boolean {
@@ -12,11 +13,40 @@ class ShootoutSound {
 
   public setMuted(mute: boolean): void {
     this.muted = mute;
+    if (mute) {
+      this.stopCelebration();
+    }
   }
 
   public toggleMute(): boolean {
     this.muted = !this.muted;
+    if (this.muted) {
+      this.stopCelebration();
+    }
     return this.muted;
+  }
+
+  public stopCelebration(): void {
+    if (this.celebrationGain && this.ctx) {
+      try {
+        this.celebrationGain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.celebrationGain.gain.setValueAtTime(0.0001, this.ctx.currentTime);
+        this.celebrationGain.disconnect();
+      } catch {
+        // ignore audio teardown errors
+      }
+    }
+    this.celebrationGain = null;
+  }
+
+  private getCelebrationBus(ctx: AudioContext): GainNode {
+    if (!this.celebrationGain) {
+      const bus = ctx.createGain();
+      bus.gain.setValueAtTime(1.0, ctx.currentTime);
+      bus.connect(ctx.destination);
+      this.celebrationGain = bus;
+    }
+    return this.celebrationGain;
   }
 
   public unlock(): void {
@@ -318,6 +348,153 @@ class ShootoutSound {
     gain.connect(ctx.destination);
     noise.start(now);
     noise.stop(now + 1.1);
+  }
+
+  public playCrackerPop(delay = 0, pitchMul = 1, gainScale = 1): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const bus = this.getCelebrationBus(ctx);
+    const t = ctx.currentTime + Math.max(0, delay);
+
+    // Sharp firecracker snap transient
+    const osc = ctx.createOscillator();
+    const oGain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(920 * pitchMul, t);
+    osc.frequency.exponentialRampToValueAtTime(135, t + 0.032);
+    oGain.gain.setValueAtTime(0.16 * gainScale, t);
+    oGain.gain.exponentialRampToValueAtTime(0.0008, t + 0.038);
+    osc.connect(oGain);
+    oGain.connect(bus);
+    osc.start(t);
+    osc.stop(t + 0.045);
+
+    // Crisp high-frequency powder crackle burst
+    if (this.noiseBuffer) {
+      const noise = ctx.createBufferSource();
+      noise.buffer = this.noiseBuffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime((1800 + Math.random() * 1900) * pitchMul, t);
+      filter.Q.setValueAtTime(1.6, t);
+
+      const nGain = ctx.createGain();
+      nGain.gain.setValueAtTime(0.28 * gainScale, t);
+      nGain.gain.exponentialRampToValueAtTime(0.0008, t + 0.065);
+
+      noise.connect(filter);
+      filter.connect(nGain);
+      nGain.connect(bus);
+      noise.start(t, Math.random() * 1.2);
+      noise.stop(t + 0.075);
+    }
+  }
+
+  public playFireworkBurst(intensity = 1, withCrackers = true): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const bus = this.getCelebrationBus(ctx);
+    const now = ctx.currentTime;
+    const scale = Math.max(0.45, Math.min(1.3, intensity));
+
+    // Aerial mortar boom
+    const boomOsc = ctx.createOscillator();
+    const boomGain = ctx.createGain();
+    boomOsc.type = 'sine';
+    boomOsc.frequency.setValueAtTime(128, now);
+    boomOsc.frequency.exponentialRampToValueAtTime(32, now + 0.34);
+    boomGain.gain.setValueAtTime(0.32 * scale, now);
+    boomGain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    boomOsc.connect(boomGain);
+    boomGain.connect(bus);
+    boomOsc.start(now);
+    boomOsc.stop(now + 0.4);
+
+    // Resonant sky explosion tail
+    if (this.noiseBuffer) {
+      const burstNoise = ctx.createBufferSource();
+      burstNoise.buffer = this.noiseBuffer;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(1600, now);
+      lp.frequency.exponentialRampToValueAtTime(240, now + 0.65);
+
+      const bGain = ctx.createGain();
+      bGain.gain.setValueAtTime(0.28 * scale, now);
+      bGain.gain.exponentialRampToValueAtTime(0.001, now + 0.68);
+
+      burstNoise.connect(lp);
+      lp.connect(bGain);
+      bGain.connect(bus);
+      burstNoise.start(now, Math.random() * 0.8);
+      burstNoise.stop(now + 0.72);
+    }
+
+    // Multi-pop firecracker sparkle cluster right after the mortar boom
+    if (withCrackers) {
+      const popCount = 5 + Math.floor(Math.random() * 5);
+      for (let i = 0; i < popCount; i++) {
+        const delay = 0.04 + i * 0.045 + Math.random() * 0.06;
+        const pitch = 0.82 + Math.random() * 0.55;
+        const gScale = (0.55 + Math.random() * 0.45) * scale;
+        this.playCrackerPop(delay, pitch, gScale);
+      }
+    }
+  }
+
+  public playVictoryCelebration(): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    this.stopCelebration();
+    const bus = this.getCelebrationBus(ctx);
+    const now = ctx.currentTime;
+
+    // Extended stadium crowd celebration roar
+    if (this.noiseBuffer) {
+      const roar = ctx.createBufferSource();
+      roar.buffer = this.noiseBuffer;
+      roar.loop = true;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(520, now);
+      filter.frequency.linearRampToValueAtTime(860, now + 0.65);
+      filter.frequency.linearRampToValueAtTime(620, now + 3.6);
+      filter.Q.setValueAtTime(0.58, now);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.32, now + 0.25);
+      gain.gain.setValueAtTime(0.28, now + 2.2);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 4.4);
+
+      roar.connect(filter);
+      filter.connect(gain);
+      gain.connect(bus);
+      roar.start(now);
+      roar.stop(now + 4.5);
+    }
+
+    // Uplifting stadium championship brass chord
+    const fanfare = [
+      { freq: 392.0, delay: 0.0, dur: 0.35 },
+      { freq: 493.88, delay: 0.11, dur: 0.35 },
+      { freq: 587.33, delay: 0.22, dur: 0.45 },
+      { freq: 783.99, delay: 0.34, dur: 0.95 },
+    ];
+    fanfare.forEach((n) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(n.freq, now + n.delay);
+      gain.gain.setValueAtTime(0.0001, now + n.delay);
+      gain.gain.linearRampToValueAtTime(0.065, now + n.delay + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + n.delay + n.dur);
+      osc.connect(gain);
+      gain.connect(bus);
+      osc.start(now + n.delay);
+      osc.stop(now + n.delay + n.dur + 0.04);
+    });
   }
 }
 

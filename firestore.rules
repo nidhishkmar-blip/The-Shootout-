@@ -1,0 +1,186 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+
+    function isNonNegInt(v) {
+      return v is int && v >= 0 && v <= 1000000;
+    }
+
+    function isValidUserStats(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'totalMatches',
+        'wins',
+        'losses',
+        'totalGoals',
+        'totalKicks',
+        'totalSaves',
+        'bestScore',
+        'perfectShootouts',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'uid',
+        'totalMatches',
+        'wins',
+        'losses',
+        'totalGoals',
+        'totalKicks',
+        'totalSaves',
+        'bestScore',
+        'perfectShootouts',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.uid == userId &&
+      data.uid == request.auth.uid &&
+      isNonNegInt(data.totalMatches) &&
+      isNonNegInt(data.wins) &&
+      isNonNegInt(data.losses) &&
+      isNonNegInt(data.totalGoals) &&
+      isNonNegInt(data.totalKicks) &&
+      isNonNegInt(data.totalSaves) &&
+      isNonNegInt(data.bestScore) &&
+      isNonNegInt(data.perfectShootouts) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidMatchRecord(data, userId, matchId) {
+      return data.keys().hasAll([
+        'uid',
+        'id',
+        'playedAt',
+        'userTeamId',
+        'userTeamName',
+        'userTeamCode',
+        'oppTeamId',
+        'oppTeamName',
+        'oppTeamCode',
+        'firstShooter',
+        'userGoals',
+        'oppGoals',
+        'userSaves',
+        'roundsPlayed',
+        'userKicksTaken',
+        'winner',
+        'createdAt'
+      ]) && data.keys().hasOnly([
+        'uid',
+        'id',
+        'playedAt',
+        'userTeamId',
+        'userTeamName',
+        'userTeamCode',
+        'oppTeamId',
+        'oppTeamName',
+        'oppTeamCode',
+        'firstShooter',
+        'userGoals',
+        'oppGoals',
+        'userSaves',
+        'roundsPlayed',
+        'userKicksTaken',
+        'winner',
+        'createdAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.uid == userId &&
+      data.uid == request.auth.uid &&
+      data.id is string &&
+      data.id.size() >= 1 &&
+      data.id.size() <= 64 &&
+      data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.id == matchId &&
+      data.playedAt is int &&
+      data.playedAt >= 0 &&
+      data.userTeamId is string && data.userTeamId.size() >= 1 && data.userTeamId.size() <= 40 &&
+      data.userTeamName is string && data.userTeamName.size() >= 1 && data.userTeamName.size() <= 80 &&
+      data.userTeamCode is string && data.userTeamCode.size() >= 1 && data.userTeamCode.size() <= 12 &&
+      data.oppTeamId is string && data.oppTeamId.size() >= 1 && data.oppTeamId.size() <= 40 &&
+      data.oppTeamName is string && data.oppTeamName.size() >= 1 && data.oppTeamName.size() <= 80 &&
+      data.oppTeamCode is string && data.oppTeamCode.size() >= 1 && data.oppTeamCode.size() <= 12 &&
+      data.firstShooter in ['USER', 'OPP'] &&
+      isNonNegInt(data.userGoals) &&
+      isNonNegInt(data.oppGoals) &&
+      isNonNegInt(data.userSaves) &&
+      isNonNegInt(data.roundsPlayed) &&
+      isNonNegInt(data.userKicksTaken) &&
+      data.winner in ['USER', 'OPP', 'DRAW'] &&
+      data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserStats(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserStats(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalMatches',
+          'wins',
+          'losses',
+          'totalGoals',
+          'totalKicks',
+          'totalSaves',
+          'bestScore',
+          'perfectShootouts',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /matches/{matchId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(matchId) && isOwner(userId);
+        allow list: if isSignedIn() && isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(matchId)
+          && isOwner(userId)
+          && isValidMatchRecord(incoming(), userId, matchId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId));
+        allow update: if false;
+        allow delete: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(matchId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+  }
+}

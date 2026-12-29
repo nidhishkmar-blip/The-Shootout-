@@ -1,0 +1,184 @@
+{
+  "entities": {
+    "UserStats": {
+      "title": "UserStats",
+      "description": "Cumulative shootout record and stats for a signed-in user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "totalMatches": {
+          "type": "integer",
+          "description": "Total completed shootouts."
+        },
+        "wins": {
+          "type": "integer",
+          "description": "Total shootout wins."
+        },
+        "losses": {
+          "type": "integer",
+          "description": "Total shootout losses."
+        },
+        "totalGoals": {
+          "type": "integer",
+          "description": "Total penalties scored by the user."
+        },
+        "totalKicks": {
+          "type": "integer",
+          "description": "Total penalties taken by the user."
+        },
+        "totalSaves": {
+          "type": "integer",
+          "description": "Total penalties saved by the user."
+        },
+        "bestScore": {
+          "type": "integer",
+          "description": "Highest goals scored in a single shootout."
+        },
+        "perfectShootouts": {
+          "type": "integer",
+          "description": "Number of 5-for-5 shootouts."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user stats were created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user stats were last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "totalMatches",
+        "wins",
+        "losses",
+        "totalGoals",
+        "totalKicks",
+        "totalSaves",
+        "bestScore",
+        "perfectShootouts",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MatchRecord": {
+      "title": "MatchRecord",
+      "description": "Completed shootout summary record belonging to a signed-in user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "description": "Unique match record identifier.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when the match finished."
+        },
+        "userTeamId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "userTeamName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "userTeamCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12
+        },
+        "oppTeamId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "oppTeamName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "oppTeamCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12
+        },
+        "firstShooter": {
+          "type": "string",
+          "enum": ["USER", "OPP"]
+        },
+        "userGoals": {
+          "type": "integer"
+        },
+        "oppGoals": {
+          "type": "integer"
+        },
+        "userSaves": {
+          "type": "integer"
+        },
+        "roundsPlayed": {
+          "type": "integer"
+        },
+        "userKicksTaken": {
+          "type": "integer"
+        },
+        "winner": {
+          "type": "string",
+          "enum": ["USER", "OPP", "DRAW"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "id",
+        "playedAt",
+        "userTeamId",
+        "userTeamName",
+        "userTeamCode",
+        "oppTeamId",
+        "oppTeamName",
+        "oppTeamCode",
+        "firstShooter",
+        "userGoals",
+        "oppGoals",
+        "userSaves",
+        "roundsPlayed",
+        "userKicksTaken",
+        "winner",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserStats" },
+      "description": "Private cumulative shootout stats document owned strictly by the signed-in user."
+    },
+    "/users/{userId}/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchRecord" },
+      "description": "Match history subcollection owned strictly by the signed-in user."
+    }
+  }
+}
